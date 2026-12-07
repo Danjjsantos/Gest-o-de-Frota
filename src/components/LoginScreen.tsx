@@ -4,7 +4,7 @@ import { useFleet } from '../context/FleetContext';
 import { ForgotPasswordModal } from './modals/ForgotPasswordModal';
 
 export const LoginScreen: React.FC = () => {
-  const { login, registerFirstAdmin, users, syncSupabaseNow } = useFleet();
+  const { login, registerFirstAdmin, users, syncSupabaseNow, isInitialCloudSyncing } = useFleet();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(false);
@@ -264,9 +264,9 @@ export const LoginScreen: React.FC = () => {
                   </div>
                 )}
 
-                {hasNoUsers && (
+                {hasNoUsers && !isInitialCloudSyncing && (
                   <div className="mb-4 p-3 bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl space-y-2">
-                    <p className="font-semibold">Nenhum usuário cadastrado localmente ainda.</p>
+                    <p className="font-semibold">Nenhum usuário encontrado na nuvem ou localmente ainda.</p>
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"

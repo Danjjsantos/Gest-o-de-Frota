@@ -1,5 +1,12 @@
 import { getSupabaseClient, getSupabaseConfig } from './supabaseClient';
-import { Vehicle, ServiceOrder, User, SystemNotification } from '../types';
+import {
+  Vehicle,
+  ServiceOrder,
+  User,
+  SystemNotification,
+  NotificationSettings,
+  VehicleEquipment,
+} from '../types';
 
 export interface TableStatusInfo {
   name: string;
@@ -16,6 +23,30 @@ export interface SupabaseHealthResult {
   message: string;
   pingMs?: number;
   tables: TableStatusInfo[];
+}
+
+export interface LocalBinaryCacheHint {
+  knownDocFileKeys?: Set<string>;
+  knownAttIds?: Set<string>;
+  knownEqIds?: Set<string>;
+  knownSoAttIds?: Set<string>;
+}
+
+export interface DeleteTombstone {
+  entityType: string;
+  entityId: string;
+  deletedAt: string;
+  details?: Record<string, any>;
+}
+
+export interface SyncDigest {
+  vehicles: Array<{ id: string; updatedAt: string }>;
+  serviceOrders: Array<{ id: string; updatedAt: string }>;
+  users: Array<{ id: string; updatedAt: string }>;
+  notifications: Array<{ id: string; read: boolean }>;
+  settingsUpdatedAt: string | null;
+  tombstonesCount: number;
+  latestTombstoneAt: string | null;
 }
 
 export const REQUIRED_TABLES: Array<{ name: string; label: string; description: string }> = [
@@ -62,7 +93,7 @@ export function setProjectRestricted(reason: string) {
 
 export function isProjectRestricted(): boolean {
   if (projectRestrictedReason) {
-    // Tenta reavaliar após 5 minutos para o caso de o proprietário ter feito upgrade ou renovado o plano
+    // Reavalia após 5 minutos caso o proprietário tenha feito upgrade ou renovado a cota
     if (Date.now() - lastRestrictionCheck > 5 * 60 * 1000) {
       projectRestrictedReason = null;
       try { sessionStorage.removeItem('supabase_project_restricted'); } catch {}
@@ -93,7 +124,7 @@ export function getProjectRestrictedMessage(): string | null {
 }
 
 // =========================================================================
-// HELPER CONVERTERS & SANITIZERS (Crucial for PostgreSQL type safety)
+// HELPER CONVERTERS & SANITIZERS (PostgreSQL type safety + Egress safety)
 // =========================================================================
 
 export function parseDateToIso(val: any): string | null {
@@ -101,13 +132,11 @@ export function parseDateToIso(val: any): string | null {
   const str = String(val).trim();
   if (!str) return null;
 
-  // DD/MM/YYYY
   if (/^\d{2}\/\d{2}\/\d{4}$/.test(str)) {
     const [d, m, y] = str.split('/');
     return `${y}-${m}-${d}`;
   }
 
-  // YYYY-MM-DD
   if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
     return str.split('T')[0];
   }
@@ -121,7 +150,6 @@ export function parseTimestampToIso(val: any): string | null {
   const str = String(val).trim();
   if (!str || str.includes('Hoje') || str.includes('Agora')) return null;
 
-  // DD/MM/YYYY
   if (/^\d{2}\/\d{2}\/\d{4}$/.test(str)) {
     const [d, m, y] = str.split('/');
     return new Date(Date.UTC(Number(y), Number(m) - 1, Number(d), 12, 0, 0)).toISOString();
@@ -152,52 +180,64 @@ export function parseNumber(val: any, defaultVal: number | null = null): number 
   return isNaN(num) ? defaultVal : num;
 }
 
+function stripLargeDataUrl(val?: string): string | undefined {
+  if (!val) return undefined;
+  if (val.length > 500 && val.startsWith('data:')) return undefined;
+  return val;
+}
+
+function sanitizeDocForJson(d: any): any {
+  if (!d) return null;
+  if (d.fileUrl && d.fileUrl.length > 500 && d.fileUrl.startsWith('data:')) {
+    const { fileUrl, ...rest } = d;
+    return { ...rest, hasFile: true };
+  }
+  return d;
+}
+
+function sanitizeAttachmentForJson(att: any): any {
+  if (att.dataUrl && att.dataUrl.length > 500 && att.dataUrl.startsWith('data:')) {
+    const { dataUrl, ...rest } = att;
+    return { ...rest, hasFile: true };
+  }
+  return att;
+}
+
+function sanitizeEquipmentForJson(eq: any): any {
+  const cleanEq = { ...eq };
+  if (cleanEq.dataUrl && cleanEq.dataUrl.length > 500 && cleanEq.dataUrl.startsWith('data:')) {
+    cleanEq.dataUrl = undefined;
+    cleanEq.hasFile = true;
+  }
+  if (cleanEq.fileUrl && cleanEq.fileUrl.length > 500 && cleanEq.fileUrl.startsWith('data:')) {
+    cleanEq.fileUrl = undefined;
+    cleanEq.hasFile = true;
+  }
+  return cleanEq;
+}
+
 // Convert Frontend Vehicle to Database Row (with payload egress optimization)
 export function toDatabaseVehicle(v: Vehicle): Record<string, any> {
   const vacNum = parseNumber(v.vacuumValue);
   const vacDate = parseDateToIso(v.vacuumDate);
 
-  // Preserve vacuumReadings inside documents JSON if available
   const docs: Record<string, any> = {};
   if (v.documents) {
     Object.entries(v.documents).forEach(([k, d]: [string, any]) => {
+      if (k === '_vacuumReadings' || k === '_excludedDocuments') return;
       if (!d) return;
-      // Strip massive base64 dataUrl from JSON columns to prevent egress quota exhaustion
-      if (d.fileUrl && d.fileUrl.length > 500 && d.fileUrl.startsWith('data:')) {
-        const { fileUrl, ...rest } = d;
-        docs[k] = { ...rest, hasFile: true };
-      } else {
-        docs[k] = d;
-      }
+      docs[k] = sanitizeDocForJson(d);
     });
   }
   if (v.vacuumReadings && v.vacuumReadings.length > 0) {
     docs._vacuumReadings = v.vacuumReadings;
   }
-
-  // Sanitize attachments in JSON column (files are safely persisted in IndexedDB and vehicle_attachments)
-  const sanitizedAttachments = (Array.isArray(v.attachments) ? v.attachments : []).map(att => {
-    if (att.dataUrl && att.dataUrl.length > 500 && att.dataUrl.startsWith('data:')) {
-      const { dataUrl, ...rest } = att;
-      return { ...rest, hasFile: true };
-    }
-    return att;
-  });
-
-  const sanitizedEquipments = (Array.isArray(v.equipments) ? v.equipments : []).map(eq => {
-    let cleanEq = { ...eq };
-    if (cleanEq.dataUrl && cleanEq.dataUrl.length > 500 && cleanEq.dataUrl.startsWith('data:')) {
-      cleanEq.dataUrl = undefined;
-    }
-    if (cleanEq.fileUrl && cleanEq.fileUrl.length > 500 && cleanEq.fileUrl.startsWith('data:')) {
-      cleanEq.fileUrl = undefined;
-    }
-    return cleanEq;
-  });
-
   if (Array.isArray(v.excludedDocuments)) {
     docs._excludedDocuments = v.excludedDocuments;
   }
+
+  const sanitizedAttachments = (Array.isArray(v.attachments) ? v.attachments : []).map(sanitizeAttachmentForJson);
+  const sanitizedEquipments = (Array.isArray(v.equipments) ? v.equipments : []).map(sanitizeEquipmentForJson);
 
   return {
     id: v.id,
@@ -224,14 +264,23 @@ export function toDatabaseVehicle(v: Vehicle): Record<string, any> {
     documents: docs,
     attachments: sanitizedAttachments,
     equipments: sanitizedEquipments,
-    updated_at: new Date().toISOString()
+    created_at: parseTimestampToIso(v.createdAt) || new Date().toISOString(),
+    updated_at: v.updatedAt || new Date().toISOString(),
   };
 }
 
 // Convert Database Row to Frontend Vehicle
 export function toFrontendVehicle(row: any): Vehicle {
-  const docs = row.documents || {};
-  const readings = Array.isArray(docs._vacuumReadings) ? docs._vacuumReadings : (Array.isArray(row.vacuum_readings) ? row.vacuum_readings : []);
+  const rawDocs = row.documents || {};
+  const { _vacuumReadings, _excludedDocuments, ...cleanDocs } = rawDocs;
+
+  const readings = Array.isArray(_vacuumReadings)
+    ? _vacuumReadings
+    : (Array.isArray(row.vacuum_readings) ? row.vacuum_readings : []);
+
+  const excluded = Array.isArray(_excludedDocuments)
+    ? _excludedDocuments
+    : (Array.isArray(row.excluded_documents) ? row.excluded_documents : undefined);
 
   return {
     id: row.id,
@@ -256,11 +305,12 @@ export function toFrontendVehicle(row: any): Vehicle {
     characteristics: row.characteristics || undefined,
     additionalInfo: row.additional_info || undefined,
     notes: row.notes || undefined,
-    documents: docs,
-    excludedDocuments: Array.isArray(docs._excludedDocuments) ? docs._excludedDocuments : (Array.isArray(row.excluded_documents) ? row.excluded_documents : undefined),
+    documents: cleanDocs,
+    excludedDocuments: excluded,
     attachments: Array.isArray(row.attachments) ? row.attachments : [],
     equipments: Array.isArray(row.equipments) ? row.equipments : [],
-    createdAt: row.created_at || new Date().toISOString()
+    createdAt: row.created_at || new Date().toISOString(),
+    updatedAt: row.updated_at || row.created_at || undefined,
   };
 }
 
@@ -291,7 +341,7 @@ export function toDatabaseServiceOrder(so: ServiceOrder): Record<string, any> {
     executed_by_user_id: so.executedByUserId || null,
     executed_by_name: so.executedByName || null,
     executed_by_role: so.executedByRole || null,
-    executed_at: parseTimestampToIso(so.executedAt),
+    executed_at: parseTimestampToIso(so.executedAt || so.resolvedAt),
     closed_by_user_id: so.closedByUserId || null,
     closed_by_name: so.closedByName || null,
     closed_by_role: so.closedByRole || null,
@@ -299,12 +349,15 @@ export function toDatabaseServiceOrder(so: ServiceOrder): Record<string, any> {
     cost: parseNumber(so.cost, 0),
     images: Array.isArray(so.images) ? so.images : [],
     attachments: Array.isArray(so.attachments) ? so.attachments : [],
-    updated_at: new Date().toISOString()
+    created_at: parseTimestampToIso(so.createdAt) || new Date().toISOString(),
+    updated_at: so.updatedAt || new Date().toISOString(),
   };
 }
 
 // Convert Database Row to Frontend Service Order
 export function toFrontendServiceOrder(row: any): ServiceOrder {
+  const isResolved = row.status === 'Resolvida' || row.status === 'Encerrada';
+  const execBr = row.executed_at ? formatIsoToBrDate(row.executed_at) : undefined;
   return {
     id: row.id,
     code: row.code,
@@ -330,7 +383,8 @@ export function toFrontendServiceOrder(row: any): ServiceOrder {
     executedByUserId: row.executed_by_user_id || undefined,
     executedByName: row.executed_by_name || undefined,
     executedByRole: row.executed_by_role || undefined,
-    executedAt: row.executed_at ? formatIsoToBrDate(row.executed_at) : undefined,
+    executedAt: execBr,
+    resolvedAt: isResolved ? execBr : undefined,
     closedByUserId: row.closed_by_user_id || undefined,
     closedByName: row.closed_by_name || undefined,
     closedByRole: row.closed_by_role || undefined,
@@ -338,7 +392,8 @@ export function toFrontendServiceOrder(row: any): ServiceOrder {
     cost: parseNumber(row.cost, 0) || 0,
     images: Array.isArray(row.images) ? row.images : [],
     attachments: Array.isArray(row.attachments) ? row.attachments : [],
-    createdAt: row.created_at ? formatIsoToBrDate(row.created_at) : new Date().toLocaleDateString('pt-BR')
+    createdAt: row.created_at ? formatIsoToBrDate(row.created_at) : new Date().toLocaleDateString('pt-BR'),
+    updatedAt: row.updated_at || row.created_at || undefined,
   };
 }
 
@@ -357,7 +412,7 @@ export function toDatabaseUser(u: User): Record<string, any> {
     avatar_color: u.avatarColor || '#3b82f6',
     active: true,
     created_at: parseTimestampToIso(u.createdAt) || new Date().toISOString(),
-    updated_at: new Date().toISOString()
+    updated_at: u.updatedAt || new Date().toISOString(),
   };
 }
 
@@ -374,7 +429,83 @@ export function toFrontendUser(row: any): User {
     cnhNumber: row.cnh_number || undefined,
     cnhCategory: row.cnh_category || undefined,
     avatarColor: row.avatar_color || '#3b82f6',
-    createdAt: formatIsoToBrDate(row.created_at, '')
+    createdAt: formatIsoToBrDate(row.created_at, ''),
+    updatedAt: row.updated_at || row.created_at || undefined,
+  };
+}
+
+// Convert Frontend Notification to Database Row
+export function toDatabaseNotification(n: SystemNotification): Record<string, any> {
+  return {
+    id: n.id,
+    type: n.type,
+    title: n.title,
+    message: n.message,
+    vehicle_id: n.vehicleId || null,
+    fleet_number: n.fleetNumber || null,
+    plate: n.plate || null,
+    os_code: n.osCode || null,
+    doc_type: n.docType || null,
+    equipment_description: n.equipmentDescription || null,
+    equipment_tag: n.equipmentTag || null,
+    days_remaining: parseNumber(n.daysRemaining),
+    days_diff: parseNumber(n.daysDiff),
+    read: Boolean(n.read),
+    created_at: parseTimestampToIso(n.createdAt) || parseTimestampToIso(n.timestamp) || new Date().toISOString(),
+  };
+}
+
+// Convert Database Row to Frontend Notification
+export function toFrontendNotification(row: any): SystemNotification {
+  return {
+    id: row.id,
+    type: row.type,
+    title: row.title,
+    message: row.message,
+    vehicleId: row.vehicle_id || undefined,
+    fleetNumber: row.fleet_number || undefined,
+    plate: row.plate || undefined,
+    osCode: row.os_code || undefined,
+    docType: row.doc_type || undefined,
+    equipmentDescription: row.equipment_description || undefined,
+    equipmentTag: row.equipment_tag || undefined,
+    daysRemaining: row.days_remaining !== null && row.days_remaining !== undefined ? Number(row.days_remaining) : undefined,
+    daysDiff: row.days_diff !== null && row.days_diff !== undefined ? Number(row.days_diff) : undefined,
+    read: Boolean(row.read),
+    createdAt: row.created_at || undefined,
+    timestamp: row.created_at ? formatIsoToBrDate(row.created_at) : 'Agora mesmo',
+  };
+}
+
+// Convert Settings
+export function toDatabaseSettings(s: NotificationSettings): Record<string, any> {
+  return {
+    id: 'default',
+    sender_email: s.senderEmail || 'notificacoes@gestaofrotas.com.br',
+    days_threshold: Number(s.daysThreshold) || 30,
+    auto_email_on_new_os: Boolean(s.autoEmailOnNewOS),
+    auto_email_on_expiring_doc: Boolean(s.autoEmailOnExpiringDoc),
+    recipients_list: Array.isArray(s.recipientsList) ? s.recipientsList : [],
+    critical_days_threshold: Number(s.criticalDaysThreshold) || 7,
+    sound_alert_enabled: Boolean(s.soundAlertEnabled),
+    popup_alert_enabled: Boolean(s.popupAlertEnabled),
+    browser_push_enabled: Boolean(s.browserPushEnabled),
+    updated_at: s.updatedAt || new Date().toISOString(),
+  };
+}
+
+export function toFrontendSettings(row: any): NotificationSettings {
+  return {
+    senderEmail: row.sender_email || 'Gestão Frotas <notificacoes@gestaofrotas.com.br>',
+    daysThreshold: Number(row.days_threshold) || 30,
+    autoEmailOnNewOS: row.auto_email_on_new_os ?? true,
+    autoEmailOnExpiringDoc: row.auto_email_on_expiring_doc ?? true,
+    recipientsList: Array.isArray(row.recipients_list) ? row.recipients_list : [],
+    criticalDaysThreshold: Number(row.critical_days_threshold) || 7,
+    soundAlertEnabled: row.sound_alert_enabled ?? true,
+    popupAlertEnabled: row.popup_alert_enabled ?? true,
+    browserPushEnabled: row.browser_push_enabled ?? true,
+    updatedAt: row.updated_at || undefined,
   };
 }
 
@@ -387,14 +518,14 @@ export function toDatabaseVehicleDocument(vehicleId: string, docType: string, do
     doc_type: docType,
     number: doc.number || null,
     issue_date: parseDateToIso(doc.issueDate),
-    expiry_date: parseDateToIso(doc.expiryDate) || doc.expiryDate || null,
+    expiry_date: parseDateToIso(doc.expiryDate) || doc.expiryDate || new Date().toISOString().split('T')[0],
     status: doc.status || 'valid',
     file_url: doc.fileUrl || null,
     file_name: doc.fileName || null,
     file_type: doc.fileType || null,
     file_size: parseNumber(doc.fileSize),
     notes: doc.notes || null,
-    uploaded_at: parseTimestampToIso(doc.uploadedAt) || new Date().toISOString()
+    uploaded_at: parseTimestampToIso(doc.uploadedAt) || new Date().toISOString(),
   };
 }
 
@@ -413,7 +544,7 @@ export function toDatabaseVehicleAttachment(vehicleId: string, att: any): Record
     expiry_date: parseDateToIso(att.expiryDate),
     notes: att.notes || null,
     uploaded_by: att.uploadedBy || null,
-    uploaded_at: parseTimestampToIso(att.uploadedAt) || new Date().toISOString()
+    uploaded_at: parseTimestampToIso(att.uploadedAt) || new Date().toISOString(),
   };
 }
 
@@ -437,21 +568,25 @@ export function toDatabaseVehicleEquipment(vehicleId: string, eq: any): Record<s
     file_type: eq.fileType || null,
     file_size: parseNumber(eq.fileSize),
     uploaded_by: eq.uploadedBy || null,
-    uploaded_at: parseTimestampToIso(eq.uploadedAt) || new Date().toISOString()
+    uploaded_at: parseTimestampToIso(eq.uploadedAt) || new Date().toISOString(),
   };
 }
 
-// Convert OS Attachment to service_order_attachments row
+// Convert OS Attachment to service_order_attachments row (matches schema.sql: size, type)
 export function toDatabaseServiceOrderAttachment(serviceOrderId: string, att: any): Record<string, any> {
   return {
     id: att.id || `so-att-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
     service_order_id: serviceOrderId,
     name: att.name || 'Anexo OS',
     data_url: att.dataUrl || att.fileUrl || '',
-    file_type: att.fileType || 'image/jpeg',
-    file_size: parseNumber(att.fileSize, 0) || 0,
-    uploaded_at: parseTimestampToIso(att.uploadedAt) || new Date().toISOString()
+    size: parseNumber(att.size ?? att.fileSize, 0) || 0,
+    type: att.type || att.fileType || 'image/jpeg',
+    uploaded_at: parseTimestampToIso(att.uploadedAt) || new Date().toISOString(),
   };
+}
+
+function makeTombstoneId(entityType: string, entityId: string): string {
+  return `tombstone-${entityType}-${entityId}`.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120);
 }
 
 // =========================================================================
@@ -576,7 +711,6 @@ export class SupabaseService {
     const start = performance.now();
     let isConnected = true;
     let message = 'Conexão ativa com Supabase';
-
     const tablesInfo: TableStatusInfo[] = [];
 
     for (const t of REQUIRED_TABLES) {
@@ -655,14 +789,332 @@ export class SupabaseService {
   }
 
   /**
-   * Carrega todos os dados do Supabase (Vice-Versa: Banco -> Aplicação)
-   * Carrega os dados mestres e todas as tabelas relacionais dedicadas
+   * Consulta ultraleve (~1KB) para verificar se há alterações remotas antes de baixar payloads maiores
    */
-  static async fetchAll(): Promise<{
+  static async fetchSyncDigest(): Promise<SyncDigest | null> {
+    if (isProjectRestricted()) return null;
+    const client = getSupabaseClient();
+    if (!client) return null;
+
+    try {
+      const [vehRes, soRes, userRes, notifRes, setRes, tombRes] = await Promise.all([
+        client.from('vehicles').select('id, updated_at'),
+        client.from('service_orders').select('id, updated_at'),
+        client.from('users').select('id, updated_at'),
+        client.from('notifications').select('id, read'),
+        client.from('notification_settings').select('id, updated_at').eq('id', 'default').maybeSingle(),
+        client.from('audit_logs').select('id, created_at').eq('action', 'DELETE'),
+      ]);
+
+      for (const r of [vehRes, soRes, userRes, notifRes, setRes, tombRes]) {
+        if (r.error && isQuotaOrRestrictionError(r.error)) {
+          setProjectRestricted(r.error.message);
+          return null;
+        }
+      }
+
+      const tombs = Array.isArray(tombRes.data) ? tombRes.data : [];
+      const latestTomb = tombs.reduce<string | null>((max, t: any) => {
+        if (!t.created_at) return max;
+        return !max || t.created_at > max ? t.created_at : max;
+      }, null);
+
+      return {
+        vehicles: (vehRes.data || []).map((v: any) => ({ id: v.id, updatedAt: v.updated_at || '' })),
+        serviceOrders: (soRes.data || []).map((s: any) => ({ id: s.id, updatedAt: s.updated_at || '' })),
+        users: (userRes.data || []).map((u: any) => ({ id: u.id, updatedAt: u.updated_at || '' })),
+        notifications: (notifRes.data || []).map((n: any) => ({ id: n.id, read: Boolean(n.read) })),
+        settingsUpdatedAt: setRes.data?.updated_at || null,
+        tombstonesCount: tombs.length,
+        latestTombstoneAt: latestTomb,
+      };
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return null;
+    }
+  }
+
+  /**
+   * Registra um tombstone de exclusão em audit_logs para propagar exclusões entre navegadores/dispositivos
+   */
+  static async recordDeleteTombstone(entityType: string, entityId: string, meta?: Record<string, any>): Promise<void> {
+    if (isProjectRestricted()) return;
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    try {
+      await client.from('audit_logs').upsert(
+        {
+          id: makeTombstoneId(entityType, entityId),
+          action: 'DELETE',
+          entity_type: entityType,
+          entity_id: entityId,
+          details: {
+            deletedAt: new Date().toISOString(),
+            ...(meta || {}),
+          },
+          created_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+    } catch {}
+  }
+
+  static async clearDeleteTombstone(entityType: string, entityId: string): Promise<void> {
+    if (isProjectRestricted()) return;
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    try {
+      await client.from('audit_logs').delete().eq('id', makeTombstoneId(entityType, entityId));
+    } catch {}
+  }
+
+  static async fetchDeleteTombstones(): Promise<DeleteTombstone[]> {
+    if (isProjectRestricted()) return [];
+    const client = getSupabaseClient();
+    if (!client) return [];
+
+    try {
+      const { data, error } = await client
+        .from('audit_logs')
+        .select('entity_type, entity_id, details, created_at')
+        .eq('action', 'DELETE');
+
+      if (error) {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return [];
+      }
+
+      return (data || [])
+        .filter((row: any) => row.entity_type && row.entity_id)
+        .map((row: any) => ({
+          entityType: row.entity_type,
+          entityId: row.entity_id,
+          deletedAt: row.details?.deletedAt || row.created_at || new Date().toISOString(),
+          details: row.details || {},
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Busca configurações globais do sistema na tabela notification_settings
+   */
+  static async fetchSettings(): Promise<NotificationSettings | null> {
+    if (isProjectRestricted()) return null;
+    const client = getSupabaseClient();
+    if (!client) return null;
+
+    try {
+      const { data, error } = await client
+        .from('notification_settings')
+        .select('*')
+        .eq('id', 'default')
+        .maybeSingle();
+
+      if (error) {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return null;
+      }
+      return data ? toFrontendSettings(data) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  static async upsertSettings(settings: NotificationSettings): Promise<boolean> {
+    if (isProjectRestricted()) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+
+    try {
+      const row = toDatabaseSettings(settings);
+      const { error } = await client.from('notification_settings').upsert(row, { onConflict: 'id' });
+      if (error) {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  /**
+   * Busca um único veículo completo (incluindo arquivos) por ID - útil em eventos Realtime
+   */
+  static async fetchVehicleById(vehicleId: string): Promise<Vehicle | null> {
+    if (isProjectRestricted()) return null;
+    const client = getSupabaseClient();
+    if (!client) return null;
+
+    try {
+      const [vRes, docRes, attRes, eqRes] = await Promise.all([
+        client.from('vehicles').select('*').eq('id', vehicleId).maybeSingle(),
+        client.from('vehicle_documents').select('*').eq('vehicle_id', vehicleId),
+        client.from('vehicle_attachments').select('*').eq('vehicle_id', vehicleId),
+        client.from('vehicle_equipments').select('*').eq('vehicle_id', vehicleId),
+      ]);
+
+      if (vRes.error || !vRes.data) return null;
+      return SupabaseService.assembleVehicle(
+        vRes.data,
+        docRes.data || [],
+        attRes.data || [],
+        eqRes.data || []
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  private static assembleVehicle(
+    row: any,
+    vehDocs: any[],
+    vehAtts: any[],
+    vehEqs: any[]
+  ): Vehicle {
+    const v = toFrontendVehicle(row);
+
+    // Mesclar documentos da tabela vehicle_documents
+    if (vehDocs.length > 0) {
+      const docsObj: any = { ...(v.documents || {}) };
+      vehDocs.forEach((d: any) => {
+        if (d.doc_type) {
+          const existing = docsObj[d.doc_type] || {};
+          docsObj[d.doc_type] = {
+            ...existing,
+            type: d.doc_type,
+            number: d.number || existing.number || undefined,
+            issueDate: d.issue_date || existing.issueDate || undefined,
+            expiryDate: d.expiry_date || existing.expiryDate || '',
+            status: d.status || existing.status || 'valid',
+            fileUrl: d.file_url || stripLargeDataUrl(existing.fileUrl) || undefined,
+            fileName: d.file_name || existing.fileName || undefined,
+            fileType: d.file_type || existing.fileType || undefined,
+            fileSize: d.file_size || existing.fileSize || undefined,
+            notes: d.notes || existing.notes || undefined,
+            uploadedAt: d.uploaded_at ? formatIsoToBrDate(d.uploaded_at) : (existing.uploadedAt || undefined),
+          };
+        }
+      });
+      v.documents = docsObj;
+    }
+
+    // Mesclar anexos da tabela vehicle_attachments
+    if (vehAtts.length > 0) {
+      const tableAttMap = new Map<string, any>(
+        vehAtts.map((a: any) => [
+          a.id,
+          {
+            id: a.id,
+            name: a.name,
+            dataUrl: a.data_url || '',
+            fileType: a.file_type || 'application/pdf',
+            fileSize: a.file_size || 0,
+            category: a.category || 'Outro',
+            number: a.number || undefined,
+            issueDate: a.issue_date || undefined,
+            expiryDate: a.expiry_date || undefined,
+            notes: a.notes || undefined,
+            uploadedBy: a.uploaded_by || 'Sistema',
+            uploadedAt: a.uploaded_at ? formatIsoToBrDate(a.uploaded_at) : '',
+          },
+        ])
+      );
+
+      const mergedAtts: any[] = [];
+      const seenAttIds = new Set<string>();
+
+      (v.attachments || []).forEach(existingAtt => {
+        const tableAtt = tableAttMap.get(existingAtt.id);
+        mergedAtts.push({
+          ...existingAtt,
+          ...(tableAtt || {}),
+          dataUrl: (tableAtt?.dataUrl && tableAtt.dataUrl.length > 0)
+            ? tableAtt.dataUrl
+            : (existingAtt.dataUrl || ''),
+        });
+        seenAttIds.add(existingAtt.id);
+      });
+
+      tableAttMap.forEach((tableAtt, id) => {
+        if (!seenAttIds.has(id)) {
+          mergedAtts.push(tableAtt);
+          seenAttIds.add(id);
+        }
+      });
+
+      v.attachments = mergedAtts;
+    }
+
+    // Mesclar equipamentos da tabela vehicle_equipments
+    if (vehEqs.length > 0) {
+      const tableEqMap = new Map<string, any>(
+        vehEqs.map((e: any) => [
+          e.id,
+          {
+            id: e.id,
+            description: e.description,
+            company: e.company || undefined,
+            tag: e.tag || undefined,
+            certificateNumber: e.certificate_number || undefined,
+            calibrationDate: e.calibration_date || undefined,
+            nextCalibrationDate: e.next_calibration_date,
+            status: e.status || 'valid',
+            notes: e.notes || undefined,
+            fileUrl: e.file_url || undefined,
+            dataUrl: e.file_url || undefined,
+            fileName: e.file_name || undefined,
+            fileType: e.file_type || undefined,
+            fileSize: e.file_size || undefined,
+            uploadedBy: e.uploaded_by || 'Sistema',
+            uploadedAt: e.uploaded_at ? formatIsoToBrDate(e.uploaded_at) : undefined,
+          },
+        ])
+      );
+
+      const mergedEqs: any[] = [];
+      const seenEqIds = new Set<string>();
+
+      (v.equipments || []).forEach(existingEq => {
+        const tableEq = tableEqMap.get(existingEq.id);
+        mergedEqs.push({
+          ...existingEq,
+          ...(tableEq || {}),
+          fileUrl: tableEq?.fileUrl || existingEq.fileUrl || undefined,
+          dataUrl: tableEq?.fileUrl || existingEq.dataUrl || undefined,
+        });
+        seenEqIds.add(existingEq.id);
+      });
+
+      tableEqMap.forEach((tableEq, id) => {
+        if (!seenEqIds.has(id)) {
+          mergedEqs.push(tableEq);
+          seenEqIds.add(id);
+        }
+      });
+
+      v.equipments = mergedEqs;
+    }
+
+    return v;
+  }
+
+  /**
+   * Carrega todos os dados do Supabase (Banco -> Aplicação)
+   * Otimizado contra egress quota: baixa metadata primeiro e só baixa binários base64 que ainda não estão no cache local (IndexedDB).
+   */
+  static async fetchAll(localCache?: LocalBinaryCacheHint): Promise<{
     vehicles: Vehicle[];
     serviceOrders: ServiceOrder[];
     users: User[];
     notifications: SystemNotification[];
+    settings: NotificationSettings | null;
+    tombstones: DeleteTombstone[];
   }> {
     const client = getSupabaseClient();
     if (!client) throw new Error('Cliente Supabase não configurado');
@@ -707,176 +1159,152 @@ export class SupabaseService {
       }
     }
 
-    // 4. Fetch Notifications
-    const { data: notifData, error: notifErr } = await client.from('notifications').select('*');
-    if (notifErr && notifErr.code !== 'PGRST205') {
-      if (isQuotaOrRestrictionError(notifErr)) {
-        setProjectRestricted(notifErr.message);
-        throw new Error(`Cota do Supabase excedida: ${notifErr.message}`);
-      }
-      console.warn('Aviso ao buscar notificações do Supabase:', notifErr.message);
+    // 4. Fetch Notifications, Settings, Tombstones in parallel
+    const [notifRes, settingsRes, tombRes] = await Promise.all([
+      client.from('notifications').select('*'),
+      client.from('notification_settings').select('*').eq('id', 'default').maybeSingle(),
+      client.from('audit_logs').select('entity_type, entity_id, details, created_at').eq('action', 'DELETE'),
+    ]);
+
+    if (notifRes.error && notifRes.error.code !== 'PGRST205' && isQuotaOrRestrictionError(notifRes.error)) {
+      setProjectRestricted(notifRes.error.message);
+      throw new Error(`Cota do Supabase excedida: ${notifRes.error.message}`);
     }
 
-    // 5. Fetch Subtabelas Relacionais (Documentos, Anexos, Equipamentos)
+    // 5. Fetch Subtabelas Relacionais com otimização de binários (metadata first, fetch blobs only if missing locally)
     let allDocs: any[] = [];
     let allVehAtts: any[] = [];
     let allEqs: any[] = [];
     let allSoAtts: any[] = [];
 
+    // 5a. vehicle_documents
     try {
-      const res = await client.from('vehicle_documents').select('*');
-      if (Array.isArray(res.data)) allDocs = res.data;
+      const res = await client
+        .from('vehicle_documents')
+        .select('id, vehicle_id, doc_type, number, issue_date, expiry_date, status, file_name, file_type, file_size, notes, uploaded_at');
+      if (Array.isArray(res.data)) {
+        const missingDocBlobIds = res.data
+          .filter((d: any) => {
+            const hasMetaFile = Boolean(d.file_name || (d.file_size && d.file_size > 0));
+            const key = `${d.vehicle_id}:${d.doc_type}`;
+            return hasMetaFile && (!localCache?.knownDocFileKeys || !localCache.knownDocFileKeys.has(key));
+          })
+          .map((d: any) => d.id);
+
+        const blobMap = new Map<string, string>();
+        if (missingDocBlobIds.length > 0) {
+          const blobRes = await client
+            .from('vehicle_documents')
+            .select('id, file_url')
+            .in('id', missingDocBlobIds);
+          if (Array.isArray(blobRes.data)) {
+            blobRes.data.forEach((b: any) => {
+              if (b.file_url) blobMap.set(b.id, b.file_url);
+            });
+          }
+        } else if (!localCache) {
+          // Sem hint de cache: garantir fetch completo se houver poucos docs
+          const fullRes = await client.from('vehicle_documents').select('id, file_url');
+          if (Array.isArray(fullRes.data)) {
+            fullRes.data.forEach((b: any) => {
+              if (b.file_url) blobMap.set(b.id, b.file_url);
+            });
+          }
+        }
+        allDocs = res.data.map((d: any) => ({ ...d, file_url: blobMap.get(d.id) || null }));
+      }
     } catch {}
 
+    // 5b. vehicle_attachments
     try {
-      const res = await client.from('vehicle_attachments').select('*');
-      if (Array.isArray(res.data)) allVehAtts = res.data;
+      const res = await client
+        .from('vehicle_attachments')
+        .select('id, vehicle_id, name, file_type, file_size, category, number, issue_date, expiry_date, notes, uploaded_by, uploaded_at');
+      if (Array.isArray(res.data)) {
+        const missingAttIds = res.data
+          .filter((a: any) => !localCache?.knownAttIds || !localCache.knownAttIds.has(a.id))
+          .map((a: any) => a.id);
+
+        const blobMap = new Map<string, string>();
+        if (missingAttIds.length > 0) {
+          const blobRes = await client
+            .from('vehicle_attachments')
+            .select('id, data_url')
+            .in('id', missingAttIds);
+          if (Array.isArray(blobRes.data)) {
+            blobRes.data.forEach((b: any) => {
+              if (b.data_url) blobMap.set(b.id, b.data_url);
+            });
+          }
+        }
+        allVehAtts = res.data.map((a: any) => ({ ...a, data_url: blobMap.get(a.id) || '' }));
+      }
     } catch {}
 
+    // 5c. vehicle_equipments
     try {
-      const res = await client.from('vehicle_equipments').select('*');
-      if (Array.isArray(res.data)) allEqs = res.data;
+      const res = await client
+        .from('vehicle_equipments')
+        .select('id, vehicle_id, description, company, tag, certificate_number, calibration_date, next_calibration_date, status, notes, file_name, file_type, file_size, uploaded_by, uploaded_at');
+      if (Array.isArray(res.data)) {
+        const missingEqIds = res.data
+          .filter((e: any) => {
+            const hasMetaFile = Boolean(e.file_name || (e.file_size && e.file_size > 0));
+            return hasMetaFile && (!localCache?.knownEqIds || !localCache.knownEqIds.has(e.id));
+          })
+          .map((e: any) => e.id);
+
+        const blobMap = new Map<string, string>();
+        if (missingEqIds.length > 0) {
+          const blobRes = await client
+            .from('vehicle_equipments')
+            .select('id, file_url')
+            .in('id', missingEqIds);
+          if (Array.isArray(blobRes.data)) {
+            blobRes.data.forEach((b: any) => {
+              if (b.file_url) blobMap.set(b.id, b.file_url);
+            });
+          }
+        }
+        allEqs = res.data.map((e: any) => ({ ...e, file_url: blobMap.get(e.id) || null }));
+      }
     } catch {}
 
+    // 5d. service_order_attachments
     try {
-      const res = await client.from('service_order_attachments').select('*');
-      if (Array.isArray(res.data)) allSoAtts = res.data;
+      const res = await client
+        .from('service_order_attachments')
+        .select('id, service_order_id, name, size, type, uploaded_at');
+      if (Array.isArray(res.data)) {
+        const missingSoIds = res.data
+          .filter((a: any) => !localCache?.knownSoAttIds || !localCache.knownSoAttIds.has(a.id))
+          .map((a: any) => a.id);
+
+        const blobMap = new Map<string, string>();
+        if (missingSoIds.length > 0) {
+          const blobRes = await client
+            .from('service_order_attachments')
+            .select('id, data_url')
+            .in('id', missingSoIds);
+          if (Array.isArray(blobRes.data)) {
+            blobRes.data.forEach((b: any) => {
+              if (b.data_url) blobMap.set(b.id, b.data_url);
+            });
+          }
+        }
+        allSoAtts = res.data.map((a: any) => ({ ...a, data_url: blobMap.get(a.id) || '' }));
+      }
     } catch {}
 
     const mappedUsers: User[] = (usersData || []).map(toFrontendUser);
 
-    // Mapear veículos e mesclar registros das tabelas filhas caso existam
     const mappedVehicles: Vehicle[] = (vehiclesData || []).map(row => {
-      const v = toFrontendVehicle(row);
-
-      // Mesclar documentos da tabela vehicle_documents
-      const vehDocs = allDocs.filter((d: any) => d.vehicle_id === v.id);
-      if (vehDocs.length > 0) {
-        const docsObj: any = { ...(v.documents || {}) };
-        vehDocs.forEach((d: any) => {
-          if (d.doc_type) {
-            const existing = docsObj[d.doc_type] || {};
-            docsObj[d.doc_type] = {
-              ...existing,
-              type: d.doc_type,
-              number: d.number || existing.number || undefined,
-              issueDate: d.issue_date || existing.issueDate || undefined,
-              expiryDate: d.expiry_date || existing.expiryDate || '',
-              status: d.status || existing.status || 'valid',
-              fileUrl: d.file_url || existing.fileUrl || undefined,
-              fileName: d.file_name || existing.fileName || undefined,
-              fileType: d.file_type || existing.fileType || undefined,
-              fileSize: d.file_size || existing.fileSize || undefined,
-              notes: d.notes || existing.notes || undefined,
-              uploadedAt: d.uploaded_at ? formatIsoToBrDate(d.uploaded_at) : (existing.uploadedAt || undefined)
-            };
-          }
-        });
-        v.documents = docsObj;
-      }
-
-      // Mesclar anexos da tabela vehicle_attachments garantindo que dataUrl com conteúdo prevaleça
-      const vehAtts = allVehAtts.filter((a: any) => a.vehicle_id === v.id);
-      if (vehAtts.length > 0) {
-        const tableAttMap = new Map<string, any>(
-          vehAtts.map((a: any) => [
-            a.id,
-            {
-              id: a.id,
-              name: a.name,
-              dataUrl: a.data_url || '',
-              fileType: a.file_type || 'application/pdf',
-              fileSize: a.file_size || 0,
-              category: a.category || 'Outro',
-              number: a.number || undefined,
-              issueDate: a.issue_date || undefined,
-              expiryDate: a.expiry_date || undefined,
-              notes: a.notes || undefined,
-              uploadedBy: a.uploaded_by || 'Sistema',
-              uploadedAt: a.uploaded_at ? formatIsoToBrDate(a.uploaded_at) : ''
-            }
-          ])
-        );
-
-        const mergedAtts: any[] = [];
-        const seenAttIds = new Set<string>();
-
-        (v.attachments || []).forEach(existingAtt => {
-          const tableAtt = tableAttMap.get(existingAtt.id);
-          mergedAtts.push({
-            ...existingAtt,
-            ...(tableAtt || {}),
-            dataUrl: (tableAtt?.dataUrl && tableAtt.dataUrl.length > 0) 
-              ? tableAtt.dataUrl 
-              : (existingAtt.dataUrl || ''),
-          });
-          seenAttIds.add(existingAtt.id);
-        });
-
-        tableAttMap.forEach((tableAtt, id) => {
-          if (!seenAttIds.has(id)) {
-            mergedAtts.push(tableAtt);
-            seenAttIds.add(id);
-          }
-        });
-
-        v.attachments = mergedAtts;
-      }
-
-      // Mesclar equipamentos da tabela vehicle_equipments
-      const vehEqs = allEqs.filter((e: any) => e.vehicle_id === v.id);
-      if (vehEqs.length > 0) {
-        const tableEqMap = new Map<string, any>(
-          vehEqs.map((e: any) => [
-            e.id,
-            {
-              id: e.id,
-              description: e.description,
-              company: e.company || undefined,
-              tag: e.tag || undefined,
-              certificateNumber: e.certificate_number || undefined,
-              calibrationDate: e.calibration_date || undefined,
-              nextCalibrationDate: e.next_calibration_date,
-              status: e.status || 'valid',
-              notes: e.notes || undefined,
-              fileUrl: e.file_url || undefined,
-              fileName: e.file_name || undefined,
-              fileType: e.file_type || undefined,
-              fileSize: e.file_size || undefined,
-              uploadedBy: e.uploaded_by || 'Sistema',
-              uploadedAt: e.uploaded_at ? formatIsoToBrDate(e.uploaded_at) : undefined
-            }
-          ])
-        );
-
-        const mergedEqs: any[] = [];
-        const seenEqIds = new Set<string>();
-
-        (v.equipments || []).forEach(existingEq => {
-          const tableEq = tableEqMap.get(existingEq.id);
-          mergedEqs.push({
-            ...existingEq,
-            ...(tableEq || {}),
-            fileUrl: tableEq?.fileUrl || existingEq.fileUrl || undefined,
-            dataUrl: tableEq?.fileUrl || existingEq.dataUrl || undefined,
-          });
-          seenEqIds.add(existingEq.id);
-        });
-
-        tableEqMap.forEach((tableEq, id) => {
-          if (!seenEqIds.has(id)) {
-            mergedEqs.push(tableEq);
-            seenEqIds.add(id);
-          }
-        });
-
-        v.equipments = mergedEqs;
-      }
-
-      return v;
+      const vehDocs = allDocs.filter((d: any) => d.vehicle_id === row.id);
+      const vehAtts = allVehAtts.filter((a: any) => a.vehicle_id === row.id);
+      const vehEqs = allEqs.filter((e: any) => e.vehicle_id === row.id);
+      return SupabaseService.assembleVehicle(row, vehDocs, vehAtts, vehEqs);
     });
 
-    // Mapear ordens de serviço e mesclar anexos da tabela service_order_attachments
     const mappedServiceOrders: ServiceOrder[] = (soData || []).map(row => {
       const so = toFrontendServiceOrder(row);
       const osAtts = allSoAtts.filter((a: any) => a.service_order_id === so.id);
@@ -888,10 +1316,10 @@ export class SupabaseService {
               id: a.id,
               name: a.name,
               dataUrl: a.data_url || '',
-              fileType: a.file_type || 'image/jpeg',
-              fileSize: a.file_size || 0,
-              uploadedAt: a.uploaded_at ? formatIsoToBrDate(a.uploaded_at) : undefined
-            }
+              type: a.type || a.file_type || 'image/jpeg',
+              size: a.size ?? a.file_size ?? 0,
+              uploadedAt: a.uploaded_at ? formatIsoToBrDate(a.uploaded_at) : undefined,
+            },
           ])
         );
 
@@ -903,8 +1331,8 @@ export class SupabaseService {
           mergedSoAtts.push({
             ...existingAtt,
             ...(tableAtt || {}),
-            dataUrl: (tableAtt?.dataUrl && tableAtt.dataUrl.length > 0) 
-              ? tableAtt.dataUrl 
+            dataUrl: (tableAtt?.dataUrl && tableAtt.dataUrl.length > 0)
+              ? tableAtt.dataUrl
               : (existingAtt.dataUrl || ''),
           });
           seenSoIds.add(existingAtt.id);
@@ -922,29 +1350,24 @@ export class SupabaseService {
       return so;
     });
 
-    const mappedNotifications: SystemNotification[] = (notifData || []).map((row: any) => ({
-      id: row.id,
-      type: row.type,
-      title: row.title,
-      message: row.message,
-      vehicleId: row.vehicle_id || undefined,
-      fleetNumber: row.fleet_number || undefined,
-      plate: row.plate || undefined,
-      osCode: row.os_code || undefined,
-      docType: row.doc_type || undefined,
-      equipmentDescription: row.equipment_description || undefined,
-      equipmentTag: row.equipment_tag || undefined,
-      daysRemaining: row.days_remaining !== null ? row.days_remaining : undefined,
-      daysDiff: row.days_diff !== null ? row.days_diff : undefined,
-      read: Boolean(row.read),
-      timestamp: row.created_at ? formatIsoToBrDate(row.created_at) : 'Agora mesmo'
-    }));
+    const mappedNotifications: SystemNotification[] = (notifRes.data || []).map(toFrontendNotification);
+    const mappedSettings = settingsRes.data ? toFrontendSettings(settingsRes.data) : null;
+    const mappedTombstones: DeleteTombstone[] = (tombRes.data || [])
+      .filter((row: any) => row.entity_type && row.entity_id)
+      .map((row: any) => ({
+        entityType: row.entity_type,
+        entityId: row.entity_id,
+        deletedAt: row.details?.deletedAt || row.created_at || new Date().toISOString(),
+        details: row.details || {},
+      }));
 
     return {
       vehicles: mappedVehicles,
       serviceOrders: mappedServiceOrders,
       users: mappedUsers,
-      notifications: mappedNotifications
+      notifications: mappedNotifications,
+      settings: mappedSettings,
+      tombstones: mappedTombstones,
     };
   }
 
@@ -955,7 +1378,8 @@ export class SupabaseService {
     vehicles: Vehicle[],
     serviceOrders: ServiceOrder[],
     users: User[],
-    notifications: SystemNotification[]
+    notifications: SystemNotification[],
+    settings?: NotificationSettings
   ): Promise<{
     usersCount: number;
     vehiclesCount: number;
@@ -991,18 +1415,13 @@ export class SupabaseService {
     let attachmentsCount = 0;
     let equipmentsCount = 0;
 
-    // 1. Upsert Users (Garante que usuários responsáveis existam)
+    // 1. Upsert Users
     try {
       const usersRows = users.map(toDatabaseUser);
       if (usersRows.length > 0) {
         const { error: userErr } = await client.from('users').upsert(usersRows, { onConflict: 'id' });
         if (userErr) {
-          if (isQuotaOrRestrictionError(userErr)) {
-            setProjectRestricted(userErr.message);
-            console.warn('Aviso de cota do Supabase ao salvar usuários:', userErr.message);
-          } else {
-            console.warn('Aviso ao salvar usuários no Supabase:', userErr.message);
-          }
+          if (isQuotaOrRestrictionError(userErr)) setProjectRestricted(userErr.message);
           errors.push(`Usuários: ${userErr.message}`);
         } else {
           usersCount = usersRows.length;
@@ -1013,19 +1432,14 @@ export class SupabaseService {
       errors.push(`Usuários erro: ${err.message}`);
     }
 
-    // 2. Upsert Vehicles (Garante que veículos existam para as foreign keys das OSs e subtabelas)
+    // 2. Upsert Vehicles
     try {
       if (!isProjectRestricted()) {
         const vehicleRows = vehicles.map(toDatabaseVehicle);
         if (vehicleRows.length > 0) {
           const { error: vehErr } = await client.from('vehicles').upsert(vehicleRows, { onConflict: 'id' });
           if (vehErr) {
-            if (isQuotaOrRestrictionError(vehErr)) {
-              setProjectRestricted(vehErr.message);
-              console.warn('Aviso de cota do Supabase ao salvar veículos:', vehErr.message);
-            } else {
-              console.warn('Aviso ao salvar veículos no Supabase:', vehErr.message);
-            }
+            if (isQuotaOrRestrictionError(vehErr)) setProjectRestricted(vehErr.message);
             errors.push(`Veículos: ${vehErr.message}`);
           } else {
             vehiclesCount = vehicleRows.length;
@@ -1044,7 +1458,7 @@ export class SupabaseService {
         vehicles.forEach(v => {
           if (v.documents) {
             Object.entries(v.documents).forEach(([docType, doc]) => {
-              if (doc && (doc as any).expiryDate) {
+              if (doc && ((doc as any).expiryDate || (doc as any).fileUrl)) {
                 const row = toDatabaseVehicleDocument(v.id, docType, doc);
                 if (row) docRows.push(row);
               }
@@ -1118,19 +1532,14 @@ export class SupabaseService {
       errors.push(`Equipamentos erro: ${err.message}`);
     }
 
-    // 6. Upsert Service Orders (Após veículos estarem salvos)
+    // 6. Upsert Service Orders
     try {
       if (!isProjectRestricted()) {
         const orderRows = serviceOrders.map(toDatabaseServiceOrder);
         if (orderRows.length > 0) {
           const { error: soErr } = await client.from('service_orders').upsert(orderRows, { onConflict: 'id' });
           if (soErr) {
-            if (isQuotaOrRestrictionError(soErr)) {
-              setProjectRestricted(soErr.message);
-              console.warn('Aviso de cota do Supabase ao salvar OSs:', soErr.message);
-            } else {
-              console.warn('Aviso ao salvar OSs no Supabase:', soErr.message);
-            }
+            if (isQuotaOrRestrictionError(soErr)) setProjectRestricted(soErr.message);
             errors.push(`Ordens de Serviço: ${soErr.message}`);
           } else {
             ordersCount = orderRows.length;
@@ -1164,24 +1573,7 @@ export class SupabaseService {
     // 8. Upsert Notifications
     try {
       if (!isProjectRestricted()) {
-        const notifRows = notifications.map(n => ({
-          id: n.id,
-          type: n.type,
-          title: n.title,
-          message: n.message,
-          vehicle_id: n.vehicleId || null,
-          fleet_number: n.fleetNumber || null,
-          plate: n.plate || null,
-          os_code: n.osCode || null,
-          doc_type: n.docType || null,
-          equipment_description: n.equipmentDescription || null,
-          equipment_tag: n.equipmentTag || null,
-          days_remaining: parseNumber(n.daysRemaining),
-          days_diff: parseNumber(n.daysDiff),
-          read: Boolean(n.read),
-          created_at: new Date().toISOString()
-        }));
-
+        const notifRows = notifications.map(toDatabaseNotification);
         if (notifRows.length > 0) {
           const { error: notifErr } = await client.from('notifications').upsert(notifRows, { onConflict: 'id' });
           if (notifErr) {
@@ -1195,6 +1587,11 @@ export class SupabaseService {
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
       errors.push(`Notificações erro: ${err.message}`);
+    }
+
+    // 9. Upsert Notification Settings
+    if (settings && !isProjectRestricted()) {
+      await SupabaseService.upsertSettings(settings);
     }
 
     return {
@@ -1223,17 +1620,15 @@ export class SupabaseService {
       if (error) {
         if (isQuotaOrRestrictionError(error)) {
           setProjectRestricted(error.message);
-          console.warn('Aviso de cota ao salvar veículo no Supabase:', error.message);
         } else {
           console.warn('Falha ao salvar veículo no Supabase:', error.message);
         }
         return false;
       }
 
-      // Sincronizar também nas tabelas filhas dedicadas
+      // Sincronizar subtabelas dedicadas
       try {
         if (!isProjectRestricted()) {
-          // Documentos
           if (v.documents) {
             const docRows: any[] = [];
             Object.entries(v.documents).forEach(([docType, doc]) => {
@@ -1247,13 +1642,11 @@ export class SupabaseService {
             }
           }
 
-          // Anexos
           if (Array.isArray(v.attachments) && v.attachments.length > 0) {
             const attRows = v.attachments.map(att => toDatabaseVehicleAttachment(v.id, att));
             await client.from('vehicle_attachments').upsert(attRows, { onConflict: 'id' });
           }
 
-          // Equipamentos
           if (Array.isArray(v.equipments) && v.equipments.length > 0) {
             const eqRows = v.equipments.map(eq => toDatabaseVehicleEquipment(v.id, eq));
             await client.from('vehicle_equipments').upsert(eqRows, { onConflict: 'id' });
@@ -1265,18 +1658,13 @@ export class SupabaseService {
 
       return true;
     } catch (err: any) {
-      if (isQuotaOrRestrictionError(err)) {
-        setProjectRestricted(err.message);
-        console.warn('Aviso de cota do Supabase ao salvar veículo:', err.message);
-      } else {
-        console.warn('Aviso ao salvar veículo no Supabase:', err.message);
-      }
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
       return false;
     }
   }
 
   /**
-   * Salvar anexo diretamente no Supabase na tabela vehicle_attachments e atualizar a frota
+   * Salvar anexo diretamente no Supabase na tabela vehicle_attachments e atualizar a frota (sem base64 no JSON pai)
    */
   static async saveVehicleAttachment(vehicleId: string, att: any): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1285,29 +1673,24 @@ export class SupabaseService {
     try {
       const attRow = toDatabaseVehicleAttachment(vehicleId, att);
       const { error: attErr } = await client.from('vehicle_attachments').upsert(attRow, { onConflict: 'id' });
-      if (attErr) {
-        if (isQuotaOrRestrictionError(attErr)) setProjectRestricted(attErr.message);
-        console.warn('Aviso ao salvar em vehicle_attachments:', attErr.message);
-      }
+      if (attErr && isQuotaOrRestrictionError(attErr)) setProjectRestricted(attErr.message);
 
-      // Atualizar também o campo JSON attachments do veículo
-      const { data: vRow } = await client.from('vehicles').select('attachments').eq('id', vehicleId).single();
+      const { data: vRow } = await client.from('vehicles').select('attachments').eq('id', vehicleId).maybeSingle();
       if (vRow) {
         const existing: any[] = Array.isArray(vRow.attachments) ? vRow.attachments : [];
         const filtered = existing.filter((a: any) => a.id !== att.id);
-        const updated = [att, ...filtered];
+        const updated = [sanitizeAttachmentForJson(att), ...filtered.map(sanitizeAttachmentForJson)];
         await client.from('vehicles').update({ attachments: updated, updated_at: new Date().toISOString() }).eq('id', vehicleId);
       }
       return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao salvar anexo de veículo no Supabase:', err.message);
       return false;
     }
   }
 
   /**
-   * Excluir anexo de veículo no Supabase
+   * Excluir anexo de veículo no Supabase + registrar tombstone
    */
   static async deleteVehicleAttachment(vehicleId: string, attachmentId: string): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1315,22 +1698,63 @@ export class SupabaseService {
     if (!client) return false;
     try {
       await client.from('vehicle_attachments').delete().eq('id', attachmentId);
-      const { data: vRow } = await client.from('vehicles').select('attachments').eq('id', vehicleId).single();
+      const { data: vRow } = await client.from('vehicles').select('attachments').eq('id', vehicleId).maybeSingle();
       if (vRow) {
         const existing: any[] = Array.isArray(vRow.attachments) ? vRow.attachments : [];
         const updated = existing.filter((a: any) => a.id !== attachmentId);
         await client.from('vehicles').update({ attachments: updated, updated_at: new Date().toISOString() }).eq('id', vehicleId);
       }
+      await SupabaseService.recordDeleteTombstone('vehicle_attachment', attachmentId, { vehicleId });
       return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao excluir anexo de veículo:', err.message);
       return false;
     }
   }
 
   /**
-   * Salvar documento de veículo no Supabase imediatamente
+   * Salvar equipamento diretamente no Supabase na tabela vehicle_equipments
+   */
+  static async saveVehicleEquipment(vehicleId: string, eq: VehicleEquipment): Promise<boolean> {
+    if (isProjectRestricted()) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+    try {
+      const eqRow = toDatabaseVehicleEquipment(vehicleId, eq);
+      const { error } = await client.from('vehicle_equipments').upsert(eqRow, { onConflict: 'id' });
+      if (error && isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+      return !error;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  /**
+   * Excluir equipamento de veículo no Supabase + registrar tombstone
+   */
+  static async deleteVehicleEquipment(vehicleId: string, equipmentId: string): Promise<boolean> {
+    if (isProjectRestricted()) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+    try {
+      await client.from('vehicle_equipments').delete().eq('id', equipmentId);
+      const { data: vRow } = await client.from('vehicles').select('equipments').eq('id', vehicleId).maybeSingle();
+      if (vRow) {
+        const existing: any[] = Array.isArray(vRow.equipments) ? vRow.equipments : [];
+        const updated = existing.filter((e: any) => e.id !== equipmentId);
+        await client.from('vehicles').update({ equipments: updated, updated_at: new Date().toISOString() }).eq('id', vehicleId);
+      }
+      await SupabaseService.recordDeleteTombstone('vehicle_equipment', equipmentId, { vehicleId });
+      return true;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  /**
+   * Salvar documento de veículo no Supabase imediatamente (sem base64 no JSON pai)
    */
   static async saveVehicleDocument(vehicleId: string, docType: string, doc: any): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1341,22 +1765,29 @@ export class SupabaseService {
       if (docRow) {
         await client.from('vehicle_documents').upsert(docRow, { onConflict: 'id' });
       }
-      const { data: vRow } = await client.from('vehicles').select('documents').eq('id', vehicleId).single();
+      const { data: vRow } = await client.from('vehicles').select('documents').eq('id', vehicleId).maybeSingle();
       if (vRow) {
         const existingDocs = vRow.documents || {};
-        const updatedDocs = { ...existingDocs, [docType]: doc };
+        const excluded = Array.isArray(existingDocs._excludedDocuments)
+          ? existingDocs._excludedDocuments.filter((d: string) => d !== docType)
+          : undefined;
+        const updatedDocs: Record<string, any> = {
+          ...existingDocs,
+          [docType]: sanitizeDocForJson(doc),
+        };
+        if (excluded) updatedDocs._excludedDocuments = excluded;
         await client.from('vehicles').update({ documents: updatedDocs, updated_at: new Date().toISOString() }).eq('id', vehicleId);
       }
+      await SupabaseService.clearDeleteTombstone('vehicle_document', `${vehicleId}:${docType}`);
       return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao salvar documento no Supabase:', err.message);
       return false;
     }
   }
 
   /**
-   * Excluir documento de veículo no Supabase
+   * Excluir documento de veículo no Supabase + marcar excludedDocuments + tombstone
    */
   static async deleteVehicleDocument(vehicleId: string, docType: string): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1364,22 +1795,31 @@ export class SupabaseService {
     if (!client) return false;
     try {
       await client.from('vehicle_documents').delete().eq('vehicle_id', vehicleId).eq('doc_type', docType);
-      const { data: vRow } = await client.from('vehicles').select('documents').eq('id', vehicleId).single();
+      const { data: vRow } = await client.from('vehicles').select('documents, attachments').eq('id', vehicleId).maybeSingle();
       if (vRow) {
         const existingDocs = { ...(vRow.documents || {}) };
         delete existingDocs[docType];
-        await client.from('vehicles').update({ documents: existingDocs, updated_at: new Date().toISOString() }).eq('id', vehicleId);
+        const prevExcluded = Array.isArray(existingDocs._excludedDocuments) ? existingDocs._excludedDocuments : [];
+        existingDocs._excludedDocuments = Array.from(new Set([...prevExcluded, docType]));
+        const updatedAtts = Array.isArray(vRow.attachments)
+          ? vRow.attachments.filter((a: any) => a.category !== docType)
+          : [];
+        await client.from('vehicles').update({
+          documents: existingDocs,
+          attachments: updatedAtts,
+          updated_at: new Date().toISOString(),
+        }).eq('id', vehicleId);
       }
+      await SupabaseService.recordDeleteTombstone('vehicle_document', `${vehicleId}:${docType}`, { vehicleId, docType });
       return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao excluir documento de veículo no Supabase:', err.message);
       return false;
     }
   }
 
   /**
-   * Deletar veículo no Supabase
+   * Deletar veículo no Supabase + subtabelas + tombstone
    */
   static async deleteVehicle(id: string): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1387,28 +1827,27 @@ export class SupabaseService {
     if (!client) return false;
 
     try {
-      // Limpar subtabelas caso ON DELETE CASCADE não esteja ativo
       await Promise.allSettled([
         client.from('vehicle_documents').delete().eq('vehicle_id', id),
         client.from('vehicle_attachments').delete().eq('vehicle_id', id),
-        client.from('vehicle_equipments').delete().eq('vehicle_id', id)
+        client.from('vehicle_equipments').delete().eq('vehicle_id', id),
       ]);
 
       const { error } = await client.from('vehicles').delete().eq('id', id);
       if (error) {
         if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-        console.warn('Aviso ao deletar veículo no Supabase:', error.message);
+        return false;
       }
-      return !error;
+      await SupabaseService.recordDeleteTombstone('vehicle', id);
+      return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao deletar veículo:', err.message);
       return false;
     }
   }
 
   /**
-   * Salvar ou atualizar Ordem de Serviço (Garante que o veículo exista para evitar erro de FK)
+   * Salvar ou atualizar Ordem de Serviço
    */
   static async upsertServiceOrder(so: ServiceOrder, vehicleFallback?: Vehicle): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1416,7 +1855,6 @@ export class SupabaseService {
     if (!client) return false;
 
     try {
-      // Se tiver dados do veículo, garante que o veículo está persistido antes de tentar salvar a OS
       if (vehicleFallback) {
         await SupabaseService.upsertVehicle(vehicleFallback);
       }
@@ -1424,39 +1862,26 @@ export class SupabaseService {
       const row = toDatabaseServiceOrder(so);
       const { error } = await client.from('service_orders').upsert(row, { onConflict: 'id' });
       if (error) {
-        if (isQuotaOrRestrictionError(error)) {
-          setProjectRestricted(error.message);
-          console.warn('Aviso de cota ao salvar OS no Supabase:', error.message);
-        } else {
-          console.warn('Falha ao salvar OS no Supabase:', error.message);
-        }
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
         return false;
       }
 
-      // Sincronizar anexos da OS se existirem
       if (Array.isArray(so.attachments) && so.attachments.length > 0) {
         try {
           const attRows = so.attachments.map(att => toDatabaseServiceOrderAttachment(so.id, att));
           await client.from('service_order_attachments').upsert(attRows, { onConflict: 'id' });
-        } catch (subErr) {
-          console.debug('Aviso anexos de OS ao salvar:', subErr);
-        }
+        } catch {}
       }
 
       return true;
     } catch (err: any) {
-      if (isQuotaOrRestrictionError(err)) {
-        setProjectRestricted(err.message);
-        console.warn('Aviso de cota ao salvar OS no Supabase:', err.message);
-      } else {
-        console.warn('Aviso ao salvar OS no Supabase:', err.message);
-      }
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
       return false;
     }
   }
 
   /**
-   * Deletar Ordem de Serviço
+   * Deletar Ordem de Serviço + tombstone
    */
   static async deleteServiceOrder(id: string): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1468,12 +1893,12 @@ export class SupabaseService {
       const { error } = await client.from('service_orders').delete().eq('id', id);
       if (error) {
         if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-        console.warn('Aviso ao deletar OS no Supabase:', error.message);
+        return false;
       }
-      return !error;
+      await SupabaseService.recordDeleteTombstone('service_order', id);
+      return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao deletar OS:', err.message);
       return false;
     }
   }
@@ -1490,28 +1915,18 @@ export class SupabaseService {
       const row = toDatabaseUser(u);
       const { error } = await client.from('users').upsert(row, { onConflict: 'id' });
       if (error) {
-        if (isQuotaOrRestrictionError(error)) {
-          setProjectRestricted(error.message);
-          console.warn('Aviso de cota ao salvar usuário no Supabase:', error.message);
-        } else {
-          console.warn('Falha ao salvar usuário no Supabase:', error.message);
-        }
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
         return false;
       }
       return true;
     } catch (err: any) {
-      if (isQuotaOrRestrictionError(err)) {
-        setProjectRestricted(err.message);
-        console.warn('Aviso de cota ao salvar usuário no Supabase:', err.message);
-      } else {
-        console.warn('Aviso ao salvar usuário no Supabase:', err.message);
-      }
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
       return false;
     }
   }
 
   /**
-   * Deletar Usuário
+   * Deletar Usuário + tombstone
    */
   static async deleteUser(id: string): Promise<boolean> {
     if (isProjectRestricted()) return false;
@@ -1522,24 +1937,89 @@ export class SupabaseService {
       const { error } = await client.from('users').delete().eq('id', id);
       if (error) {
         if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-        console.warn('Aviso ao deletar usuário no Supabase:', error.message);
+        return false;
       }
-      return !error;
+      await SupabaseService.recordDeleteTombstone('user', id);
+      return true;
     } catch (err: any) {
       if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      console.warn('Aviso ao deletar usuário:', err.message);
       return false;
     }
   }
 
   /**
-   * Assinar atualizações em tempo real (Supabase Realtime)
-   * Permite que alterações feitas no banco ou por outros usuários atualizem a interface instantaneamente!
+   * Salvar / Atualizar / Deletar Notificações
+   */
+  static async upsertNotification(n: SystemNotification): Promise<boolean> {
+    if (isProjectRestricted()) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+
+    try {
+      const row = toDatabaseNotification(n);
+      const { error } = await client.from('notifications').upsert(row, { onConflict: 'id' });
+      if (error) {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  static async upsertNotifications(list: SystemNotification[]): Promise<boolean> {
+    if (isProjectRestricted() || list.length === 0) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+
+    try {
+      const rows = list.map(toDatabaseNotification);
+      const { error } = await client.from('notifications').upsert(rows, { onConflict: 'id' });
+      if (error) {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  static async deleteNotification(id: string): Promise<boolean> {
+    if (isProjectRestricted()) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+
+    try {
+      const { error } = await client.from('notifications').delete().eq('id', id);
+      if (error) {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return false;
+      }
+      await SupabaseService.recordDeleteTombstone('notification', id);
+      return true;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  /**
+   * Assinar atualizações em tempo real (Supabase Realtime) em todas as tabelas
    */
   static subscribeToChanges(callbacks: {
     onVehicleChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
     onServiceOrderChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
     onUserChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onNotificationChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onSettingsChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onVehicleDocumentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onVehicleAttachmentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onVehicleEquipmentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onAuditDelete?: (tombstone: DeleteTombstone) => void;
   }): () => void {
     if (isProjectRestricted()) return () => {};
     const client = getSupabaseClient();
@@ -1551,22 +2031,56 @@ export class SupabaseService {
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'vehicles' },
-          payload => {
-            callbacks.onVehicleChange?.(payload.eventType as any, payload);
-          }
+          payload => callbacks.onVehicleChange?.(payload.eventType as any, payload)
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'service_orders' },
-          payload => {
-            callbacks.onServiceOrderChange?.(payload.eventType as any, payload);
-          }
+          payload => callbacks.onServiceOrderChange?.(payload.eventType as any, payload)
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'users' },
+          payload => callbacks.onUserChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'notifications' },
+          payload => callbacks.onNotificationChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'notification_settings' },
+          payload => callbacks.onSettingsChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'vehicle_documents' },
+          payload => callbacks.onVehicleDocumentChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'vehicle_attachments' },
+          payload => callbacks.onVehicleAttachmentChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'vehicle_equipments' },
+          payload => callbacks.onVehicleEquipmentChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'audit_logs' },
           payload => {
-            callbacks.onUserChange?.(payload.eventType as any, payload);
+            const row = payload.new as any;
+            if ((payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') && row?.action === 'DELETE' && row?.entity_type && row?.entity_id) {
+              callbacks.onAuditDelete?.({
+                entityType: row.entity_type,
+                entityId: row.entity_id,
+                deletedAt: row.details?.deletedAt || row.created_at || new Date().toISOString(),
+                details: row.details || {},
+              });
+            }
           }
         )
         .subscribe();

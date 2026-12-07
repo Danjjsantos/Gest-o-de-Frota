@@ -17,7 +17,7 @@ import {
   Check
 } from 'lucide-react';
 import { SupabaseService, TableStatusInfo, SupabaseHealthResult } from '../../services/supabaseService';
-import { getSupabaseConfig, saveSupabaseConfig } from '../../services/supabaseClient';
+import { getSupabaseConfig, saveSupabaseConfig, DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_ANON_KEY } from '../../services/supabaseClient';
 import { SUPABASE_SCHEMA_SQL } from '../../data/supabaseSchemaSql';
 import { useFleet } from '../../context/FleetContext';
 
@@ -29,7 +29,7 @@ interface SupabaseSyncModalProps {
 type TabType = 'status' | 'sql' | 'sync' | 'config';
 
 export const SupabaseSyncModal: React.FC<SupabaseSyncModalProps> = ({ isOpen, onClose }) => {
-  const { vehicles, serviceOrders, users, notifications, setVehicles, setServiceOrders, setUsers, syncSupabaseNow } = useFleet();
+  const { vehicles, serviceOrders, users, notifications, settings, syncSupabaseNow } = useFleet();
 
   const [activeTab, setActiveTab] = useState<TabType>('status');
   const [loading, setLoading] = useState(false);
@@ -96,7 +96,7 @@ export const SupabaseSyncModal: React.FC<SupabaseSyncModalProps> = ({ isOpen, on
     addLog(`Registros preparados: ${vehicles.length} veículos, ${serviceOrders.length} ordens de serviço, ${users.length} usuários.`);
 
     try {
-      const res = await SupabaseService.pushAll(vehicles, serviceOrders, users, notifications);
+      const res = await SupabaseService.pushAll(vehicles, serviceOrders, users, notifications, settings);
 
       if (res.errors.length > 0) {
         res.errors.forEach(err => addLog(`Aviso: ${err}`));
@@ -137,11 +137,13 @@ export const SupabaseSyncModal: React.FC<SupabaseSyncModalProps> = ({ isOpen, on
   };
 
   // Save manual config
-  const handleSaveConfig = () => {
+  const handleSaveConfig = async () => {
     saveSupabaseConfig(urlInput, keyInput);
-    setConfigSuccess('Configurações salvas com sucesso!');
-    setTimeout(() => setConfigSuccess(null), 3000);
-    loadHealthStatus();
+    setConfigSuccess('Configurações salvas! Sincronizando dados na nuvem...');
+    await loadHealthStatus();
+    await syncSupabaseNow();
+    setConfigSuccess('Configurações salvas e sincronizadas com sucesso!');
+    setTimeout(() => setConfigSuccess(null), 3500);
   };
 
   if (!isOpen) return null;
@@ -539,15 +541,23 @@ export const SupabaseSyncModal: React.FC<SupabaseSyncModalProps> = ({ isOpen, on
                   <div className="pt-2 flex items-center justify-between">
                     <button
                       type="button"
-                      onClick={() => {
-                        const envUrl = (import.meta.env.VITE_SUPABASE_URL as string) || '';
-                        const envKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string) || '';
+                      onClick={async () => {
+                        const envUrl =
+                          (import.meta.env.NEXT_PUBLIC_SUPABASE_URL as string) ||
+                          (import.meta.env.VITE_SUPABASE_URL as string) ||
+                          DEFAULT_SUPABASE_URL;
+                        const envKey =
+                          (import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY as string) ||
+                          (import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY as string) ||
+                          (import.meta.env.VITE_SUPABASE_ANON_KEY as string) ||
+                          DEFAULT_SUPABASE_ANON_KEY;
                         setUrlInput(envUrl);
                         setKeyInput(envKey);
-                        saveSupabaseConfig(envUrl, envKey);
-                        setConfigSuccess('Restaurado para os valores de ambiente do sistema!');
+                        saveSupabaseConfig('', '');
+                        setConfigSuccess('Restaurado para a configuração padrão de nuvem!');
                         setTimeout(() => setConfigSuccess(null), 3000);
-                        loadHealthStatus();
+                        await loadHealthStatus();
+                        await syncSupabaseNow();
                       }}
                       className="text-xs text-slate-600 hover:text-slate-900 underline"
                     >

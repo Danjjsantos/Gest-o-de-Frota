@@ -303,5 +303,50 @@ CREATE POLICY "Permitir tudo em notification_settings" ON public.notification_se
 DROP POLICY IF EXISTS "Permitir tudo em audit_logs" ON public.audit_logs;
 CREATE POLICY "Permitir tudo em audit_logs" ON public.audit_logs FOR ALL USING (true) WITH CHECK (true);
 
+-- =====================================================================
+-- HABILITAR SUPABASE REALTIME (Sincronização instantânea entre navegadores)
+-- =====================================================================
+ALTER TABLE public.users REPLICA IDENTITY FULL;
+ALTER TABLE public.vehicles REPLICA IDENTITY FULL;
+ALTER TABLE public.service_orders REPLICA IDENTITY FULL;
+ALTER TABLE public.notifications REPLICA IDENTITY FULL;
+ALTER TABLE public.vehicle_documents REPLICA IDENTITY FULL;
+ALTER TABLE public.vehicle_attachments REPLICA IDENTITY FULL;
+ALTER TABLE public.vehicle_equipments REPLICA IDENTITY FULL;
+ALTER TABLE public.service_order_attachments REPLICA IDENTITY FULL;
+ALTER TABLE public.notification_settings REPLICA IDENTITY FULL;
+ALTER TABLE public.audit_logs REPLICA IDENTITY FULL;
+
+DO $$
+DECLARE
+  tbl TEXT;
+  tables_list TEXT[] := ARRAY[
+    'users',
+    'vehicles',
+    'service_orders',
+    'notifications',
+    'vehicle_documents',
+    'vehicle_attachments',
+    'vehicle_equipments',
+    'service_order_attachments',
+    'notification_settings',
+    'audit_logs'
+  ];
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    FOREACH tbl IN ARRAY tables_list LOOP
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_publication_tables
+        WHERE pubname = 'supabase_realtime'
+          AND schemaname = 'public'
+          AND tablename = tbl
+      ) THEN
+        EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+      END IF;
+    END LOOP;
+  END IF;
+END $$;
+
 NOTIFY pgrst, 'reload schema';
 `;

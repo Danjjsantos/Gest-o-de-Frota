@@ -132,6 +132,7 @@ export interface Vehicle {
   equipments?: VehicleEquipment[];
   notes?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type OSCategory = 'Mecânica' | 'Elétrica' | 'Borracharia' | 'Driox' | 'Seva/Sacar' | 'Seva/Sascar' | 'Motora';
@@ -192,6 +193,7 @@ export interface ServiceOrder {
   cost?: number;
   images?: string[]; // Base64 data URLs for quick image preview
   attachments?: OSAttachment[];
+  updatedAt?: string;
 }
 
 export type UserRole = 
@@ -226,6 +228,7 @@ export interface User {
   cnhNumber?: string;
   cnhCategory?: string;
   createdAt: string;
+  updatedAt?: string;
   avatarColor?: string;
 }
 
@@ -244,6 +247,7 @@ export interface SystemNotification {
   daysRemaining?: number;
   daysDiff?: number;
   timestamp: string;
+  createdAt?: string;
   read: boolean;
 }
 
@@ -258,4 +262,5 @@ export interface NotificationSettings {
   soundAlertEnabled: boolean; // Aviso sonoro ativo
   popupAlertEnabled: boolean; // Pop-up em tela ativo
   browserPushEnabled: boolean; // Notificações push do navegador
+  updatedAt?: string;
 }
