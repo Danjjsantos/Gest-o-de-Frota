@@ -1,17 +1,21 @@
 // src/utils/fileStorage.ts
-// Bulletproof persistent storage using native IndexedDB with safe LocalStorage fallback
-// Prevents QuotaExceededError when saving vehicle equipments, PDF certificates, and document attachments
+// High-speed persistent storage using cached native IndexedDB connection + lightweight LocalStorage index
+// Prevents main-thread freezes & QuotaExceededError by keeping binary payloads in IndexedDB and metadata in LocalStorage
 
 const DB_NAME = 'gestao_frotas_offline_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'fleet_data';
+const MAX_LOCALSTORAGE_DATAURL_LEN = 15000;
+
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
 
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !window.indexedDB) {
-      reject(new Error('IndexedDB not supported'));
-      return;
-    }
+  if (typeof window === 'undefined' || !window.indexedDB) {
+    return Promise.reject(new Error('IndexedDB not supported'));
+  }
+  if (cachedDbPromise) return cachedDbPromise;
+
+  cachedDbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -19,9 +23,24 @@ function openDB(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_NAME);
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+        cachedDbPromise = null;
+      };
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      cachedDbPromise = null;
+      reject(request.error);
+    };
   });
+
+  return cachedDbPromise;
 }
 
 const getDeletedIds = (key: string): Set<string> => {
@@ -32,6 +51,14 @@ const getDeletedIds = (key: string): Set<string> => {
     return new Set();
   }
 };
+
+function stripDataUrlIfLarge(val?: string): string | undefined {
+  if (!val) return val;
+  if (val.length > MAX_LOCALSTORAGE_DATAURL_LEN && val.startsWith('data:')) {
+    return '';
+  }
+  return val;
+}
 
 export async function saveVehiclesToIdb(vehicles: any[]): Promise<void> {
   try {
@@ -53,7 +80,6 @@ export async function saveVehiclesToIdb(vehicles: any[]): Promise<void> {
       const store = tx.objectStore(STORE_NAME);
       store.put(cleanVehicles, 'vehicles');
 
-      // Save dedicated attachments map only for non-deleted attachments
       const attMap: Record<string, any[]> = {};
       cleanVehicles.forEach(v => {
         if (Array.isArray(v.attachments) && v.attachments.length > 0) {
@@ -70,11 +96,66 @@ export async function saveVehiclesToIdb(vehicles: any[]): Promise<void> {
   }
 }
 
-export async function loadVehiclesFromIdb(): Promise<any[] | null> {
+export async function saveServiceOrdersToIdb(serviceOrders: any[]): Promise<void> {
+  try {
+    const deletedSoIds = getDeletedIds('gestao_frotas_deleted_os_ids');
+    const cleanOrders = serviceOrders.filter(os => !deletedSoIds.has(os.id));
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(cleanOrders, 'service_orders');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (err) {
+    console.debug('IndexedDB saveServiceOrders notice:', err);
+  }
+}
+
+function hydrateVehiclesFromIdbResult(
+  rawVehicles: any[] | null,
+  attsMap: Record<string, any[]>,
+  deletedVehIds: Set<string>,
+  deletedAttIds: Set<string>,
+  deletedEqIds: Set<string>
+): any[] | null {
+  if (!rawVehicles) return null;
+
+  const vehicles = rawVehicles.filter(v => !deletedVehIds.has(v.id));
+
+  return vehicles.map(v => {
+    const backedUpAtts = attsMap[v.id] || [];
+    const currentAtts = (v.attachments || []).filter((a: any) => !deletedAttIds.has(a.id));
+
+    const enrichedAtts = currentAtts.map((a: any) => {
+      const b = backedUpAtts.find((ba: any) => ba.id === a.id);
+      return {
+        ...a,
+        ...(b || {}),
+        dataUrl: (a.dataUrl && a.dataUrl.length > 0) ? a.dataUrl : (b?.dataUrl || ''),
+      };
+    });
+
+    const currentEqs = (v.equipments || []).filter((e: any) => !deletedEqIds.has(e.id));
+
+    return {
+      ...v,
+      attachments: enrichedAtts,
+      equipments: currentEqs,
+    };
+  });
+}
+
+export async function loadAllFromIdb(): Promise<{
+  vehicles: any[] | null;
+  serviceOrders: any[] | null;
+}> {
   try {
     const deletedVehIds = getDeletedIds('gestao_frotas_deleted_vehicle_ids');
     const deletedAttIds = getDeletedIds('gestao_frotas_deleted_attachment_ids');
     const deletedEqIds = getDeletedIds('gestao_frotas_deleted_equipment_ids');
+    const deletedSoIds = getDeletedIds('gestao_frotas_deleted_os_ids');
 
     const db = await openDB();
     return new Promise((resolve) => {
@@ -82,95 +163,94 @@ export async function loadVehiclesFromIdb(): Promise<any[] | null> {
       const store = tx.objectStore(STORE_NAME);
       const reqVehicles = store.get('vehicles');
       const reqAtts = store.get('attachments_map');
+      const reqOrders = store.get('service_orders');
 
       tx.oncomplete = () => {
         const rawVehicles = Array.isArray(reqVehicles.result) ? reqVehicles.result : null;
         const attsMap = reqAtts.result || {};
+        const rawOrders = Array.isArray(reqOrders.result) ? reqOrders.result : null;
 
-        if (!rawVehicles) {
-          resolve(null);
-          return;
-        }
-
-        // Filter out deleted vehicles
-        const vehicles = rawVehicles.filter(v => !deletedVehIds.has(v.id));
-
-        // Enrich existing attachments with missing dataUrls from attsMap, never resurrect deleted ones
-        const enriched = vehicles.map(v => {
-          const backedUpAtts = attsMap[v.id] || [];
-          const currentAtts = (v.attachments || []).filter((a: any) => !deletedAttIds.has(a.id));
-
-          const enrichedAtts = currentAtts.map((a: any) => {
-            const b = backedUpAtts.find((ba: any) => ba.id === a.id);
-            return {
-              ...a,
-              ...(b || {}),
-              dataUrl: (a.dataUrl && a.dataUrl.length > 0) ? a.dataUrl : (b?.dataUrl || ''),
-            };
-          });
-
-          const currentEqs = (v.equipments || []).filter((e: any) => !deletedEqIds.has(e.id));
-
-          return {
-            ...v,
-            attachments: enrichedAtts,
-            equipments: currentEqs,
-          };
+        resolve({
+          vehicles: hydrateVehiclesFromIdbResult(rawVehicles, attsMap, deletedVehIds, deletedAttIds, deletedEqIds),
+          serviceOrders: rawOrders ? rawOrders.filter((os: any) => !deletedSoIds.has(os.id)) : null,
         });
-
-        resolve(enriched);
       };
 
-      tx.onerror = () => resolve(null);
+      tx.onerror = () => resolve({ vehicles: null, serviceOrders: null });
     });
   } catch {
-    return null;
+    return { vehicles: null, serviceOrders: null };
   }
 }
 
+export async function loadVehiclesFromIdb(): Promise<any[] | null> {
+  const res = await loadAllFromIdb();
+  return res.vehicles;
+}
+
 /**
- * Safely saves vehicles to localStorage with fallback for quota exceeded
+ * Safely saves vehicles to localStorage without ever blocking the main thread serializing multi-MB base64 blobs
+ * (full files always live in IndexedDB).
  */
 export function safeSaveVehiclesToLocalStorage(vehicles: any[]): void {
   try {
-    localStorage.setItem('gestao_frotas_vehicles', JSON.stringify(vehicles));
+    const lightweight = vehicles.map(v => ({
+      ...v,
+      attachments: (v.attachments || []).map((a: any) => ({
+        ...a,
+        dataUrl: stripDataUrlIfLarge(a.dataUrl) || '',
+      })),
+      equipments: (v.equipments || []).map((e: any) => ({
+        ...e,
+        fileUrl: stripDataUrlIfLarge(e.fileUrl),
+        dataUrl: stripDataUrlIfLarge(e.dataUrl),
+      })),
+      documents: Object.fromEntries(
+        Object.entries(v.documents || {}).map(([k, d]: [string, any]) => [
+          k,
+          d ? { ...d, fileUrl: stripDataUrlIfLarge(d.fileUrl) } : null,
+        ])
+      ),
+    }));
+    localStorage.setItem('gestao_frotas_vehicles', JSON.stringify(lightweight));
   } catch (err) {
-    console.warn('LocalStorage quota exceeded, saving lightweight version to localStorage and keeping full files in IndexedDB:', err);
-    try {
-      // Strip base64 payloads exceeding 25KB for localStorage fallback (the full files remain preserved in IndexedDB)
-      const lightweight = vehicles.map(v => ({
-        ...v,
-        attachments: (v.attachments || []).map((a: any) => ({
-          ...a,
-          dataUrl: (a.dataUrl && a.dataUrl.length > 25000) ? '' : a.dataUrl
-        })),
-        equipments: (v.equipments || []).map((e: any) => ({
-          ...e,
-          fileUrl: (e.fileUrl && e.fileUrl.length > 25000) ? '' : e.fileUrl,
-          dataUrl: (e.dataUrl && e.dataUrl.length > 25000) ? '' : e.dataUrl,
-        })),
-        documents: Object.fromEntries(
-          Object.entries(v.documents || {}).map(([k, d]: [string, any]) => [
-            k,
-            d ? { ...d, fileUrl: (d.fileUrl && d.fileUrl.length > 25000) ? '' : d.fileUrl } : null
-          ])
-        )
-      }));
-      localStorage.setItem('gestao_frotas_vehicles', JSON.stringify(lightweight));
-    } catch (fallbackErr) {
-      console.debug('Failed to save to localStorage fallback:', fallbackErr);
-    }
+    console.debug('Failed to save vehicles to localStorage:', err);
   }
 
-  // Always save a dedicated equipments map backup so equipments are never lost
+  // Always save lightweight equipments map backup
   try {
     const equipmentMap: Record<string, any[]> = {};
     vehicles.forEach(v => {
       if (v.equipments && v.equipments.length > 0) {
-        equipmentMap[v.id] = v.equipments;
+        equipmentMap[v.id] = v.equipments.map((e: any) => ({
+          ...e,
+          fileUrl: stripDataUrlIfLarge(e.fileUrl),
+          dataUrl: stripDataUrlIfLarge(e.dataUrl),
+        }));
       }
     });
     localStorage.setItem('gestao_frotas_equipments_backup', JSON.stringify(equipmentMap));
   } catch {}
 }
 
+/**
+ * Safely saves service orders to localStorage (stripping >15KB base64 images/attachments so quota is never exceeded;
+ * full payloads live in IndexedDB).
+ */
+export function safeSaveServiceOrdersToLocalStorage(serviceOrders: any[]): void {
+  try {
+    const lightweight = serviceOrders.map(os => ({
+      ...os,
+      images: Array.isArray(os.images)
+        ? os.images.map((img: string) => (img && img.length > MAX_LOCALSTORAGE_DATAURL_LEN && img.startsWith('data:')) ? '' : img).filter(Boolean)
+        : [],
+      attachments: (os.attachments || []).map((a: any) => ({
+        ...a,
+        dataUrl: stripDataUrlIfLarge(a.dataUrl) || '',
+      })),
+    }));
+    localStorage.setItem('gestao_frotas_os', JSON.stringify(lightweight));
+  } catch (err) {
+    console.debug('Failed to save service orders to localStorage:', err);
+  }
+}
