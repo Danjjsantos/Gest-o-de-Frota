@@ -983,72 +983,89 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const applyTombstoneLocally = (tomb: DeleteTombstone) => {
     if (!tomb?.entityType || !tomb?.entityId) return;
     switch (tomb.entityType) {
-      case 'vehicle':
+      case 'vehicle': {
         addDeletedVehicleId(tomb.entityId);
         removeCloudKnownId('vehicles', tomb.entityId);
-        setVehicles(prev => {
-          if (!prev.some(v => v.id === tomb.entityId)) return prev;
-          const next = prev.filter(v => v.id !== tomb.entityId);
+        const next = vehiclesRef.current.filter(v => v.id !== tomb.entityId);
+        if (next.length !== vehiclesRef.current.length) {
+          vehiclesRef.current = next;
           persistVehicles(next);
-          return next;
-        });
+          setVehicles(next);
+        }
         break;
-      case 'service_order':
+      }
+      case 'service_order': {
         addDeletedServiceOrderId(tomb.entityId);
         removeCloudKnownId('serviceOrders', tomb.entityId);
-        setServiceOrders(prev => prev.filter(so => so.id !== tomb.entityId));
+        const next = serviceOrdersRef.current.filter(so => so.id !== tomb.entityId);
+        if (next.length !== serviceOrdersRef.current.length) {
+          serviceOrdersRef.current = next;
+          persistServiceOrders(next);
+          setServiceOrders(next);
+        }
         break;
-      case 'user':
+      }
+      case 'user': {
         addDeletedUserId(tomb.entityId);
         removeCloudKnownId('users', tomb.entityId);
-        setUsers(prev => prev.filter(u => u.id !== tomb.entityId));
+        const next = usersRef.current.filter(u => u.id !== tomb.entityId);
+        if (next.length !== usersRef.current.length) {
+          usersRef.current = next;
+          setUsers(next);
+        }
         break;
-      case 'vehicle_equipment':
+      }
+      case 'vehicle_equipment': {
         addDeletedEquipmentId(tomb.entityId);
-        setVehicles(prev => {
-          const next = prev.map(v => ({
-            ...v,
-            equipments: (v.equipments || []).filter(e => e.id !== tomb.entityId),
-          }));
-          persistVehicles(next);
-          return next;
-        });
+        const next = vehiclesRef.current.map(v => ({
+          ...v,
+          equipments: (v.equipments || []).filter(e => e.id !== tomb.entityId),
+        }));
+        vehiclesRef.current = next;
+        persistVehicles(next);
+        setVehicles(next);
         break;
-      case 'vehicle_attachment':
+      }
+      case 'vehicle_attachment': {
         addDeletedAttachmentId(tomb.entityId);
-        setVehicles(prev => {
-          const next = prev.map(v => ({
-            ...v,
-            attachments: (v.attachments || []).filter(a => a.id !== tomb.entityId),
-          }));
-          persistVehicles(next);
-          return next;
-        });
+        const next = vehiclesRef.current.map(v => ({
+          ...v,
+          attachments: (v.attachments || []).filter(a => a.id !== tomb.entityId),
+        }));
+        vehiclesRef.current = next;
+        persistVehicles(next);
+        setVehicles(next);
         break;
-      case 'notification':
+      }
+      case 'notification': {
         addDeletedNotificationId(tomb.entityId);
         removeCloudKnownId('notifications', tomb.entityId);
-        setNotifications(prev => prev.filter(n => n.id !== tomb.entityId));
+        const next = notificationsRef.current.filter(n => n.id !== tomb.entityId);
+        if (next.length !== notificationsRef.current.length) {
+          notificationsRef.current = next;
+          setNotifications(next);
+        }
         break;
+      }
       case 'vehicle_document':
         if (tomb.details?.vehicleId && tomb.details?.docType) {
           const vId = tomb.details.vehicleId;
           const dType = tomb.details.docType as DocumentType;
-          setVehicles(prev => {
-            const next = prev.map(v => {
-              if (v.id !== vId) return v;
-              const docUpdatedMs = parseTimestampMs(v.updatedAt);
-              const tombMs = parseTimestampMs(tomb.deletedAt);
-              if (docUpdatedMs > tombMs + 2000 && v.documents?.[dType]) return v;
-              return {
-                ...v,
-                documents: { ...v.documents, [dType]: null },
-                excludedDocuments: Array.from(new Set([...(v.excludedDocuments || []), dType])),
-              };
-            });
-            persistVehicles(next);
-            return next;
+          const pending = loadPendingSync();
+          const tombMs = parseTimestampMs(tomb.deletedAt);
+          const next = vehiclesRef.current.map(v => {
+            if (v.id !== vId) return v;
+            const docUpdatedMs = parseTimestampMs(v.updatedAt);
+            if (pending.vehicles.includes(vId) && docUpdatedMs > tombMs) return v;
+            return {
+              ...v,
+              documents: { ...v.documents, [dType]: null },
+              excludedDocuments: Array.from(new Set([...(v.excludedDocuments || []), dType])),
+            };
           });
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         }
         break;
     }
@@ -1222,8 +1239,13 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const remoteTombEq = new Set<string>();
         const remoteTombAtt = new Set<string>();
         const remoteTombNotif = new Set<string>();
+        const remoteTombDocs = new Map<string, { vehicleId: string; docType: string; deletedAt: string }>();
+        let latestTombAt = '';
 
         (remote.tombstones || []).forEach(t => {
+          if (t.deletedAt && (!latestTombAt || t.deletedAt > latestTombAt)) {
+            latestTombAt = t.deletedAt;
+          }
           if (t.entityType === 'vehicle') {
             remoteTombVeh.add(t.entityId);
             addDeletedVehicleId(t.entityId);
@@ -1242,8 +1264,18 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           } else if (t.entityType === 'notification') {
             remoteTombNotif.add(t.entityId);
             addDeletedNotificationId(t.entityId);
+          } else if (t.entityType === 'vehicle_document' && t.details?.vehicleId && t.details?.docType) {
+            remoteTombDocs.set(`${t.details.vehicleId}:${t.details.docType}`, {
+              vehicleId: t.details.vehicleId,
+              docType: t.details.docType,
+              deletedAt: t.deletedAt,
+            });
           }
         });
+
+        if (latestTombAt) {
+          try { localStorage.setItem('gestao_frotas_last_tombstone_at', latestTombAt); } catch {}
+        }
 
         const deletedVehIds = getDeletedVehicleIds();
         const deletedEqIds = getDeletedEquipmentIds();
@@ -1271,221 +1303,254 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         });
 
-        // 5. Mesclagem autoritativa de Usuários (mais recente vence)
+        // 5. Mesclagem autoritativa de Usuários (fora do updater do React para evitar duplicação em StrictMode)
         const remoteUsersClean = (remote.users || [])
           .filter(u => !deletedUserIds.has(u.id) && !remoteTombUser.has(u.id))
           .map(sanitizeUserAtribuicoes);
         const remoteUserMap = new Map(remoteUsersClean.map(u => [u.id, u]));
 
-        setUsers(prev => {
-          const result: User[] = [];
-          const seenIds = new Set<string>();
+        const mergedUsers: User[] = [];
+        const seenUserIds = new Set<string>();
+        const usersToPush: User[] = [];
 
-          prev.forEach(local => {
-            if (deletedUserIds.has(local.id) || remoteTombUser.has(local.id)) return;
-            const ru = remoteUserMap.get(local.id);
-            if (!ru) {
-              const isPendingLocal = pending.users.includes(local.id);
-              const existedBeforeInCloud = cloudKnown.users.includes(local.id);
-              if (isPendingLocal || (!cloudKnown.initialized && !existedBeforeInCloud)) {
-                markPendingUpsert('users', local.id);
-                SupabaseService.upsertUser(local).then(ok => {
-                  if (ok) {
-                    clearPendingUpsert('users', local.id);
-                    addCloudKnownId('users', local.id);
-                  }
-                }).catch(() => {});
-                result.push(local);
-                seenIds.add(local.id);
-              }
-              return; // Caso contrário, foi excluído em outro dispositivo
+        usersRef.current.forEach(local => {
+          if (deletedUserIds.has(local.id) || remoteTombUser.has(local.id)) return;
+          const ru = remoteUserMap.get(local.id);
+          if (!ru) {
+            const isPendingLocal = pending.users.includes(local.id);
+            const existedBeforeInCloud = cloudKnown.users.includes(local.id);
+            if (isPendingLocal || (!cloudKnown.initialized && !existedBeforeInCloud)) {
+              markPendingUpsert('users', local.id);
+              usersToPush.push(local);
+              mergedUsers.push(local);
+              seenUserIds.add(local.id);
             }
+            return;
+          }
 
-            const localMs = parseTimestampMs(local.updatedAt);
-            const remoteMs = parseTimestampMs(ru.updatedAt);
-            const localWins = pending.users.includes(local.id) && localMs > remoteMs;
-            if (localWins) {
-              SupabaseService.upsertUser(local).then(ok => {
-                if (ok) clearPendingUpsert('users', local.id);
-              }).catch(() => {});
-              result.push(local);
-            } else {
-              clearPendingUpsert('users', ru.id);
-              result.push(ru);
-            }
-            seenIds.add(local.id);
-          });
-
-          remoteUsersClean.forEach(ru => {
-            if (!seenIds.has(ru.id)) {
-              result.push(ru);
-              seenIds.add(ru.id);
-            }
-          });
-
-          usersRef.current = result;
-          return result;
+          const localMs = parseTimestampMs(local.updatedAt);
+          const remoteMs = parseTimestampMs(ru.updatedAt);
+          const localWins = pending.users.includes(local.id) && localMs >= remoteMs;
+          if (localWins) {
+            usersToPush.push(local);
+            mergedUsers.push(local);
+          } else {
+            clearPendingUpsert('users', ru.id);
+            mergedUsers.push(ru);
+          }
+          seenUserIds.add(local.id);
         });
 
-        if (usersRef.current.length === 0 && remoteUsersClean.length > 0) {
-          usersRef.current = remoteUsersClean;
-        }
+        remoteUsersClean.forEach(ru => {
+          if (!seenUserIds.has(ru.id)) {
+            mergedUsers.push(ru);
+            seenUserIds.add(ru.id);
+          }
+        });
 
-        // 6. Mesclagem autoritativa de Veículos (mais recente vence + preservação de binários)
+        usersRef.current = mergedUsers;
+        setUsers(mergedUsers);
+        usersToPush.forEach(u => {
+          SupabaseService.upsertUser(u).then(ok => {
+            if (ok) {
+              clearPendingUpsert('users', u.id);
+              addCloudKnownId('users', u.id);
+            }
+          }).catch(() => {});
+        });
+
+        // 6. Mesclagem autoritativa de Veículos (preservação de binários + tombstones de documentos)
         const remoteVehiclesClean = (remote.vehicles || [])
           .filter(rv => !deletedVehIds.has(rv.id) && !remoteTombVeh.has(rv.id))
           .map(normalizeVehicle);
         const remoteVehMap = new Map(remoteVehiclesClean.map(rv => [rv.id, rv]));
 
-        setVehicles(prev => {
-          const updatedList: Vehicle[] = [];
-          const seenVehIds = new Set<string>();
+        const updatedVehList: Vehicle[] = [];
+        const seenVehIds = new Set<string>();
+        const vehiclesToPush: Vehicle[] = [];
 
-          prev.forEach(local => {
-            if (deletedVehIds.has(local.id) || remoteTombVeh.has(local.id)) return;
-            const rm = remoteVehMap.get(local.id);
-
-            if (!rm) {
-              const isPendingLocal = pending.vehicles.includes(local.id);
-              const existedBeforeInCloud = cloudKnown.vehicles.includes(local.id);
-              if (isPendingLocal || (!cloudKnown.initialized && !existedBeforeInCloud)) {
-                markPendingUpsert('vehicles', local.id);
-                SupabaseService.upsertVehicle(local).then(ok => {
-                  if (ok) {
-                    clearPendingUpsert('vehicles', local.id);
-                    addCloudKnownId('vehicles', local.id);
-                  }
-                }).catch(() => {});
-                updatedList.push(local);
-                seenVehIds.add(local.id);
-              }
-              return; // Veículo foi excluído em outro navegador/dispositivo
+        const applyDocTombstonesToVehicle = (veh: Vehicle, allowPendingOverride: boolean): Vehicle => {
+          if (remoteTombDocs.size === 0) return veh;
+          let docsChanged = false;
+          const nextDocs: any = { ...(veh.documents || {}) };
+          const nextExcluded = new Set<string>(veh.excludedDocuments || []);
+          remoteTombDocs.forEach(t => {
+            if (t.vehicleId !== veh.id) return;
+            const vehMs = parseTimestampMs(veh.updatedAt);
+            const tombMs = parseTimestampMs(t.deletedAt);
+            if (allowPendingOverride && vehMs > tombMs) return;
+            if (nextDocs[t.docType] !== null || !nextExcluded.has(t.docType)) {
+              nextDocs[t.docType] = null;
+              nextExcluded.add(t.docType);
+              docsChanged = true;
             }
+          });
+          if (!docsChanged) return veh;
+          return {
+            ...veh,
+            documents: nextDocs,
+            excludedDocuments: Array.from(nextExcluded),
+          };
+        };
 
-            const localMs = parseTimestampMs(local.updatedAt);
-            const remoteMs = parseTimestampMs(rm.updatedAt);
-            const localWins = pending.vehicles.includes(local.id) && localMs > remoteMs;
+        vehiclesRef.current.forEach(local => {
+          if (deletedVehIds.has(local.id) || remoteTombVeh.has(local.id)) return;
+          const rm = remoteVehMap.get(local.id);
 
-            const localEqs = (local.equipments || []).filter(e => !deletedEqIds.has(e.id) && !remoteTombEq.has(e.id));
-            const remoteEqs = (rm.equipments || []).filter(e => !deletedEqIds.has(e.id) && !remoteTombEq.has(e.id));
-            const localEqMap = new Map(localEqs.map(e => [e.id, e]));
-            const remoteEqMap = new Map(remoteEqs.map(e => [e.id, e]));
-
-            let mergedEqs: VehicleEquipment[];
-            if (localWins) {
-              mergedEqs = localEqs.map(le => {
-                const re = remoteEqMap.get(le.id);
-                return {
-                  ...le,
-                  fileUrl: le.fileUrl || re?.fileUrl || undefined,
-                  dataUrl: le.dataUrl || re?.dataUrl || undefined,
-                };
-              });
-            } else {
-              mergedEqs = remoteEqs.map((re): VehicleEquipment => {
-                const le = localEqMap.get(re.id);
-                return {
-                  ...re,
-                  fileUrl: re.fileUrl || le?.fileUrl || undefined,
-                  dataUrl: re.dataUrl || re.fileUrl || le?.dataUrl || le?.fileUrl || undefined,
-                };
-              });
+          if (!rm) {
+            const isPendingLocal = pending.vehicles.includes(local.id);
+            const existedBeforeInCloud = cloudKnown.vehicles.includes(local.id);
+            if (isPendingLocal || (!cloudKnown.initialized && !existedBeforeInCloud)) {
+              markPendingUpsert('vehicles', local.id);
+              vehiclesToPush.push(local);
+              updatedVehList.push(local);
+              seenVehIds.add(local.id);
             }
+            return;
+          }
 
-            const localAtts = (local.attachments || []).filter(a => !deletedAttIds.has(a.id) && !remoteTombAtt.has(a.id));
-            const remoteAtts = (rm.attachments || []).filter(a => !deletedAttIds.has(a.id) && !remoteTombAtt.has(a.id));
-            const localAttMap = new Map(localAtts.map(a => [a.id, a]));
-            const remoteAttMap = new Map(remoteAtts.map(a => [a.id, a]));
+          const localMs = parseTimestampMs(local.updatedAt);
+          const remoteMs = parseTimestampMs(rm.updatedAt);
+          const isPendingVeh = pending.vehicles.includes(local.id);
+          const localWins = isPendingVeh && localMs >= remoteMs;
 
-            let mergedAtts: VehicleAttachment[];
-            if (localWins) {
-              mergedAtts = localAtts.map(la => {
-                const ra = remoteAttMap.get(la.id);
-                return {
-                  ...la,
-                  dataUrl: (la.dataUrl && la.dataUrl.length > 0) ? la.dataUrl : (ra?.dataUrl || ''),
-                };
-              });
-            } else {
-              mergedAtts = remoteAtts.map((ra): VehicleAttachment => {
-                const la = localAttMap.get(ra.id);
-                return {
-                  ...ra,
-                  dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
-                };
-              });
-            }
+          const localEqs = (local.equipments || []).filter(e => !deletedEqIds.has(e.id) && !remoteTombEq.has(e.id));
+          const remoteEqs = (rm.equipments || []).filter(e => !deletedEqIds.has(e.id) && !remoteTombEq.has(e.id));
+          const localEqMap = new Map(localEqs.map(e => [e.id, e]));
+          const remoteEqMap = new Map(remoteEqs.map(e => [e.id, e]));
 
-            const mergedDocs: any = localWins ? { ...(local.documents || {}) } : { ...(rm.documents || {}) };
-            const allDocKeys = new Set([
-              ...Object.keys(local.documents || {}),
-              ...Object.keys(rm.documents || {}),
-            ]);
-            const effectiveExcluded = localWins ? (local.excludedDocuments || []) : (rm.excludedDocuments || []);
-            allDocKeys.forEach(dk => {
-              if (dk === '_vacuumReadings' || dk === '_excludedDocuments') return;
-              if (effectiveExcluded.includes(dk)) {
-                mergedDocs[dk] = null;
-                return;
-              }
-              const localDoc = (local.documents as any)?.[dk];
-              const remoteDoc = (rm.documents as any)?.[dk];
-              const baseDoc = localWins ? localDoc : remoteDoc;
-              const fallbackDoc = localWins ? remoteDoc : localDoc;
-              if (!baseDoc) {
-                mergedDocs[dk] = null;
-                return;
-              }
-              if ((!baseDoc.fileUrl || baseDoc.fileUrl.length === 0) && fallbackDoc?.fileUrl) {
-                mergedDocs[dk] = {
-                  ...baseDoc,
-                  fileUrl: fallbackDoc.fileUrl,
-                  fileName: baseDoc.fileName || fallbackDoc.fileName,
-                  fileType: baseDoc.fileType || fallbackDoc.fileType,
-                  fileSize: baseDoc.fileSize || fallbackDoc.fileSize,
-                };
-              }
-            });
-
-            if (localWins) {
-              const mergedLocal: Vehicle = {
-                ...rm,
-                ...local,
-                documents: mergedDocs,
-                attachments: mergedAtts,
-                equipments: mergedEqs,
+          let mergedEqs: VehicleEquipment[];
+          if (localWins) {
+            mergedEqs = localEqs.map(le => {
+              const re = remoteEqMap.get(le.id);
+              return {
+                ...le,
+                fileUrl: le.fileUrl || re?.fileUrl || undefined,
+                dataUrl: le.dataUrl || re?.dataUrl || undefined,
               };
-              SupabaseService.upsertVehicle(mergedLocal).then(ok => {
-                if (ok) clearPendingUpsert('vehicles', local.id);
-              }).catch(() => {});
-              updatedList.push(mergedLocal);
-            } else {
-              clearPendingUpsert('vehicles', rm.id);
-              updatedList.push({
-                ...local,
-                ...rm,
-                documents: mergedDocs,
-                attachments: mergedAtts,
-                equipments: mergedEqs,
-              });
+            });
+          } else {
+            mergedEqs = remoteEqs.map((re): VehicleEquipment => {
+              const le = localEqMap.get(re.id);
+              return {
+                ...re,
+                fileUrl: re.fileUrl || le?.fileUrl || undefined,
+                dataUrl: re.dataUrl || re.fileUrl || le?.dataUrl || le?.fileUrl || undefined,
+              };
+            });
+          }
+
+          const localAtts = (local.attachments || []).filter(a => !deletedAttIds.has(a.id) && !remoteTombAtt.has(a.id));
+          const remoteAtts = (rm.attachments || []).filter(a => !deletedAttIds.has(a.id) && !remoteTombAtt.has(a.id));
+          const localAttMap = new Map(localAtts.map(a => [a.id, a]));
+          const remoteAttMap = new Map(remoteAtts.map(a => [a.id, a]));
+
+          let mergedAtts: VehicleAttachment[];
+          if (localWins) {
+            mergedAtts = localAtts.map(la => {
+              const ra = remoteAttMap.get(la.id);
+              return {
+                ...la,
+                dataUrl: (la.dataUrl && la.dataUrl.length > 0) ? la.dataUrl : (ra?.dataUrl || ''),
+              };
+            });
+          } else {
+            mergedAtts = remoteAtts.map((ra): VehicleAttachment => {
+              const la = localAttMap.get(ra.id);
+              return {
+                ...ra,
+                dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
+              };
+            });
+          }
+
+          const mergedDocs: any = localWins ? { ...(local.documents || {}) } : { ...(rm.documents || {}) };
+          const allDocKeys = new Set([
+            ...Object.keys(local.documents || {}),
+            ...Object.keys(rm.documents || {}),
+          ]);
+          const effectiveExcluded = localWins ? (local.excludedDocuments || []) : (rm.excludedDocuments || []);
+          allDocKeys.forEach(dk => {
+            if (dk === '_vacuumReadings' || dk === '_excludedDocuments') return;
+            if (effectiveExcluded.includes(dk)) {
+              mergedDocs[dk] = null;
+              return;
             }
-            seenVehIds.add(local.id);
+            const localDoc = (local.documents as any)?.[dk];
+            const remoteDoc = (rm.documents as any)?.[dk];
+            const baseDoc = localWins ? localDoc : remoteDoc;
+            const fallbackDoc = localWins ? remoteDoc : localDoc;
+            if (!baseDoc) {
+              mergedDocs[dk] = null;
+              return;
+            }
+            if ((!baseDoc.fileUrl || baseDoc.fileUrl.length === 0) && fallbackDoc?.fileUrl) {
+              mergedDocs[dk] = {
+                ...baseDoc,
+                fileUrl: fallbackDoc.fileUrl,
+                fileName: baseDoc.fileName || fallbackDoc.fileName,
+                fileType: baseDoc.fileType || fallbackDoc.fileType,
+                fileSize: baseDoc.fileSize || fallbackDoc.fileSize,
+              };
+            }
           });
 
-          remoteVehiclesClean.forEach(rv => {
-            if (!seenVehIds.has(rv.id)) {
-              updatedList.push({
+          if (localWins) {
+            const mergedLocal = applyDocTombstonesToVehicle(
+              {
+                ...rm,
+                ...local,
+                documents: mergedDocs,
+                attachments: mergedAtts,
+                equipments: mergedEqs,
+              },
+              true
+            );
+            vehiclesToPush.push(mergedLocal);
+            updatedVehList.push(mergedLocal);
+          } else {
+            clearPendingUpsert('vehicles', rm.id);
+            const mergedRemote = applyDocTombstonesToVehicle(
+              {
+                ...local,
+                ...rm,
+                documents: mergedDocs,
+                attachments: mergedAtts,
+                equipments: mergedEqs,
+              },
+              false
+            );
+            updatedVehList.push(mergedRemote);
+          }
+          seenVehIds.add(local.id);
+        });
+
+        remoteVehiclesClean.forEach(rv => {
+          if (!seenVehIds.has(rv.id)) {
+            const cleanRemote = applyDocTombstonesToVehicle(
+              {
                 ...rv,
                 equipments: (rv.equipments || []).filter(e => !deletedEqIds.has(e.id) && !remoteTombEq.has(e.id)),
                 attachments: (rv.attachments || []).filter(a => !deletedAttIds.has(a.id) && !remoteTombAtt.has(a.id)),
-              });
-              seenVehIds.add(rv.id);
-            }
-          });
+              },
+              false
+            );
+            updatedVehList.push(cleanRemote);
+            seenVehIds.add(rv.id);
+          }
+        });
 
-          const finalVehicles = updatedList.filter(v => !deletedVehIds.has(v.id) && !remoteTombVeh.has(v.id));
-          persistVehicles(finalVehicles);
-          return finalVehicles;
+        const finalVehicles = updatedVehList.filter(v => !deletedVehIds.has(v.id) && !remoteTombVeh.has(v.id));
+        vehiclesRef.current = finalVehicles;
+        persistVehicles(finalVehicles);
+        setVehicles(finalVehicles);
+        vehiclesToPush.forEach(v => {
+          SupabaseService.upsertVehicle(v).then(ok => {
+            if (ok) {
+              clearPendingUpsert('vehicles', v.id);
+              addCloudKnownId('vehicles', v.id);
+            }
+          }).catch(() => {});
         });
 
         // 7. Mesclagem autoritativa de Ordens de Serviço
@@ -1493,72 +1558,71 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .filter(so => !deletedSoIds.has(so.id) && !remoteTombSo.has(so.id));
         const remoteSoMap = new Map(remoteSoClean.map(so => [so.id, so]));
 
-        setServiceOrders(prev => {
-          const result: ServiceOrder[] = [];
-          const seenIds = new Set<string>();
+        const mergedSoList: ServiceOrder[] = [];
+        const seenSoIds = new Set<string>();
+        const ordersToPush: ServiceOrder[] = [];
 
-          prev.forEach(local => {
-            if (deletedSoIds.has(local.id) || remoteTombSo.has(local.id)) return;
-            const rso = remoteSoMap.get(local.id);
+        serviceOrdersRef.current.forEach(local => {
+          if (deletedSoIds.has(local.id) || remoteTombSo.has(local.id)) return;
+          const rso = remoteSoMap.get(local.id);
 
-            if (!rso) {
-              const isPendingLocal = pending.serviceOrders.includes(local.id);
-              const existedBeforeInCloud = cloudKnown.serviceOrders.includes(local.id);
-              if (isPendingLocal || (!cloudKnown.initialized && !existedBeforeInCloud)) {
-                markPendingUpsert('serviceOrders', local.id);
-                const veh = vehiclesRef.current.find(v => v.id === local.vehicleId);
-                SupabaseService.upsertServiceOrder(local, veh).then(ok => {
-                  if (ok) {
-                    clearPendingUpsert('serviceOrders', local.id);
-                    addCloudKnownId('serviceOrders', local.id);
-                  }
-                }).catch(() => {});
-                result.push(local);
-                seenIds.add(local.id);
-              }
-              return;
+          if (!rso) {
+            const isPendingLocal = pending.serviceOrders.includes(local.id);
+            const existedBeforeInCloud = cloudKnown.serviceOrders.includes(local.id);
+            if (isPendingLocal || (!cloudKnown.initialized && !existedBeforeInCloud)) {
+              markPendingUpsert('serviceOrders', local.id);
+              ordersToPush.push(local);
+              mergedSoList.push(local);
+              seenSoIds.add(local.id);
             }
+            return;
+          }
 
-            const localMs = parseTimestampMs(local.updatedAt);
-            const remoteMs = parseTimestampMs(rso.updatedAt);
-            const localWins = pending.serviceOrders.includes(local.id) && localMs > remoteMs;
+          const localMs = parseTimestampMs(local.updatedAt);
+          const remoteMs = parseTimestampMs(rso.updatedAt);
+          const localWins = pending.serviceOrders.includes(local.id) && localMs >= remoteMs;
 
-            if (localWins) {
-              const veh = vehiclesRef.current.find(v => v.id === local.vehicleId);
-              SupabaseService.upsertServiceOrder(local, veh).then(ok => {
-                if (ok) clearPendingUpsert('serviceOrders', local.id);
-              }).catch(() => {});
-              result.push(local);
-            } else {
-              clearPendingUpsert('serviceOrders', rso.id);
-              // Preservar dataUrl de anexos locais caso o remoto venha sem payload
-              const localAttMap = new Map((local.attachments || []).map(a => [a.id, a]));
-              const mergedAtts = (rso.attachments || []).map(ra => {
-                const la = localAttMap.get(ra.id);
-                return {
-                  ...ra,
-                  dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
-                };
-              });
-              result.push({
-                ...local,
-                ...rso,
-                attachments: mergedAtts.length > 0 ? mergedAtts : (local.attachments || []),
-                images: (rso.images && rso.images.length > 0) ? rso.images : (local.images || []),
-              });
+          if (localWins) {
+            ordersToPush.push(local);
+            mergedSoList.push(local);
+          } else {
+            clearPendingUpsert('serviceOrders', rso.id);
+            const localAttMap = new Map((local.attachments || []).map(a => [a.id, a]));
+            const mergedAtts = (rso.attachments || []).map(ra => {
+              const la = localAttMap.get(ra.id);
+              return {
+                ...ra,
+                dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
+              };
+            });
+            mergedSoList.push({
+              ...local,
+              ...rso,
+              attachments: mergedAtts.length > 0 ? mergedAtts : (local.attachments || []),
+              images: (rso.images && rso.images.length > 0) ? rso.images : (local.images || []),
+            });
+          }
+          seenSoIds.add(local.id);
+        });
+
+        remoteSoClean.forEach(rso => {
+          if (!seenSoIds.has(rso.id)) {
+            mergedSoList.push(rso);
+            seenSoIds.add(rso.id);
+          }
+        });
+
+        serviceOrdersRef.current = mergedSoList;
+        persistServiceOrders(mergedSoList);
+        setServiceOrders(mergedSoList);
+        ordersToPush.forEach(so => {
+          const veh = vehiclesRef.current.find(v => v.id === so.vehicleId);
+          SupabaseService.upsertServiceOrder(so, veh).then(ok => {
+            if (ok) {
+              clearPendingUpsert('serviceOrders', so.id);
+              addCloudKnownId('serviceOrders', so.id);
             }
-            seenIds.add(local.id);
-          });
-
-          remoteSoClean.forEach(rso => {
-            if (!seenIds.has(rso.id)) {
-              result.push(rso);
-              seenIds.add(rso.id);
-            }
-          });
-
-          persistServiceOrders(result);
-          return result;
+          }).catch(() => {});
         });
 
         // 8. Mesclagem de Notificações (OS + estado de leitura)
@@ -1566,51 +1630,49 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .filter(n => !deletedNotifIds.has(n.id) && !remoteTombNotif.has(n.id));
         const remoteNotifMap = new Map(remoteNotifsClean.map(n => [n.id, n]));
 
-        setNotifications(prev => {
-          const result: SystemNotification[] = [];
-          const seenIds = new Set<string>();
+        const mergedNotifs: SystemNotification[] = [];
+        const seenNotifIds = new Set<string>();
 
-          prev.forEach(local => {
-            if (deletedNotifIds.has(local.id) || remoteTombNotif.has(local.id)) return;
-            const rn = remoteNotifMap.get(local.id);
-            if (!rn) {
-              if (local.id.startsWith('notif-auto-') || pending.notifications.includes(local.id)) {
-                result.push(local);
-                seenIds.add(local.id);
-              }
-              return;
+        notificationsRef.current.forEach(local => {
+          if (deletedNotifIds.has(local.id) || remoteTombNotif.has(local.id)) return;
+          const rn = remoteNotifMap.get(local.id);
+          if (!rn) {
+            if (local.id.startsWith('notif-auto-') || pending.notifications.includes(local.id)) {
+              mergedNotifs.push(local);
+              seenNotifIds.add(local.id);
             }
-            result.push({
-              ...rn,
-              read: Boolean(local.read || rn.read),
-            });
-            seenIds.add(local.id);
+            return;
+          }
+          mergedNotifs.push({
+            ...rn,
+            read: Boolean(local.read || rn.read),
           });
-
-          remoteNotifsClean.forEach(rn => {
-            if (!seenIds.has(rn.id)) {
-              result.push(rn);
-              seenIds.add(rn.id);
-            }
-          });
-
-          return result;
+          seenNotifIds.add(local.id);
         });
+
+        remoteNotifsClean.forEach(rn => {
+          if (!seenNotifIds.has(rn.id)) {
+            mergedNotifs.push(rn);
+            seenNotifIds.add(rn.id);
+          }
+        });
+
+        notificationsRef.current = mergedNotifs;
+        setNotifications(mergedNotifs);
 
         // 9. Mesclagem de Configurações de Alertas (notification_settings)
         if (remote.settings) {
           const localSettingsMs = parseTimestampMs(settingsRef.current.updatedAt);
           const remoteSettingsMs = parseTimestampMs(remote.settings.updatedAt);
-          if (pending.settings && localSettingsMs > remoteSettingsMs) {
+          if (pending.settings && localSettingsMs >= remoteSettingsMs) {
             SupabaseService.upsertSettings(settingsRef.current).then(ok => {
               if (ok) markPendingSettings(false);
             }).catch(() => {});
-          } else if (remoteSettingsMs >= localSettingsMs || !settingsRef.current.updatedAt) {
+          } else {
             markPendingSettings(false);
-            setSettings(prev => ({
-              ...prev,
-              ...remote.settings!,
-            }));
+            const nextSettings = { ...settingsRef.current, ...remote.settings };
+            settingsRef.current = nextSettings;
+            setSettings(nextSettings);
           }
         }
 
@@ -1691,7 +1753,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .filter(rv => {
             if (deletedVehIds.has(rv.id)) return false;
             const lv = localVehMap.get(rv.id);
-            return !lv || (rv.updatedAt && parseTimestampMs(rv.updatedAt) > parseTimestampMs(lv.updatedAt) + 1000);
+            if (!lv) return true;
+            if (!rv.updatedAt) return false;
+            if (!lv.updatedAt) return true;
+            return Math.abs(parseTimestampMs(rv.updatedAt) - parseTimestampMs(lv.updatedAt)) > 5;
           })
           .map(rv => rv.id);
 
@@ -1699,7 +1764,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .filter(rs => {
             if (deletedSoIds.has(rs.id)) return false;
             const ls = localSoMap.get(rs.id);
-            return !ls || (rs.updatedAt && parseTimestampMs(rs.updatedAt) > parseTimestampMs(ls.updatedAt) + 1000);
+            if (!ls) return true;
+            if (!rs.updatedAt) return false;
+            if (!ls.updatedAt) return true;
+            return Math.abs(parseTimestampMs(rs.updatedAt) - parseTimestampMs(ls.updatedAt)) > 5;
           })
           .map(rs => rs.id);
 
@@ -1707,7 +1775,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .filter(ru => {
             if (deletedUserIds.has(ru.id)) return false;
             const lu = localUserMap.get(ru.id);
-            return !lu || (ru.updatedAt && parseTimestampMs(ru.updatedAt) > parseTimestampMs(lu.updatedAt) + 1000);
+            if (!lu) return true;
+            if (!ru.updatedAt) return false;
+            if (!lu.updatedAt) return true;
+            return Math.abs(parseTimestampMs(ru.updatedAt) - parseTimestampMs(lu.updatedAt)) > 5;
           })
           .map(ru => ru.id);
 
@@ -1715,20 +1786,24 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const removedSoIds = cloudKnown.serviceOrders.filter(id => !remoteSoIdsSet.has(id));
         const removedUserIds = cloudKnown.users.filter(id => !remoteUserIdsSet.has(id));
 
+        const remoteNotifsNonAuto = digest.notifications.filter(rn => !rn.id.startsWith('notif-auto-'));
+        const remoteNotifIdsSet = new Set(remoteNotifsNonAuto.map(rn => rn.id));
         const localNotifsNonAuto = notificationsRef.current.filter(
           n => !n.id.startsWith('notif-auto-') && !deletedNotifIds.has(n.id)
         );
         const needNotifs =
-          digest.notifications.some(rn => {
+          remoteNotifsNonAuto.some(rn => {
             if (deletedNotifIds.has(rn.id)) return false;
             const ln = localNotifMap.get(rn.id);
             return !ln || ln.read !== rn.read;
           }) ||
-          localNotifsNonAuto.some(ln => !digest.notifications.some(rn => rn.id === ln.id));
+          localNotifsNonAuto.some(ln => !remoteNotifIdsSet.has(ln.id)) ||
+          cloudKnown.notifications.some(id => !id.startsWith('notif-auto-') && !remoteNotifIdsSet.has(id));
 
         const needSettings = Boolean(
           digest.settingsUpdatedAt &&
-          parseTimestampMs(digest.settingsUpdatedAt) > parseTimestampMs(settingsRef.current.updatedAt) + 1000
+          (!settingsRef.current.updatedAt ||
+            Math.abs(parseTimestampMs(digest.settingsUpdatedAt) - parseTimestampMs(settingsRef.current.updatedAt)) > 5)
         );
 
         const lastTombAt = localStorage.getItem('gestao_frotas_last_tombstone_at') || '';
@@ -1750,6 +1825,13 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           try { localStorage.setItem('gestao_frotas_last_tombstone_at', digest.latestTombstoneAt); } catch {}
         }
 
+        let activeDeletedVehIds = deletedVehIds;
+        let activeDeletedSoIds = deletedSoIds;
+        let activeDeletedUserIds = deletedUserIds;
+        let activeDeletedNotifIds = deletedNotifIds;
+        let activeDeletedEqIds = deletedEqIds;
+        let activeDeletedAttIds = deletedAttIds;
+
         if (hasDeltaFetch) {
           const cacheHint = buildLocalBinaryCacheHint(vehiclesRef.current, serviceOrdersRef.current);
           const delta = await SupabaseService.fetchSelective(
@@ -1766,214 +1848,222 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
           if (delta.tombstones && delta.tombstones.length > 0) {
             delta.tombstones.forEach(t => applyTombstoneLocally(t));
+            activeDeletedVehIds = getDeletedVehicleIds();
+            activeDeletedSoIds = getDeletedServiceOrderIds();
+            activeDeletedUserIds = getDeletedUserIds();
+            activeDeletedNotifIds = getDeletedNotificationIds();
+            activeDeletedEqIds = getDeletedEquipmentIds();
+            activeDeletedAttIds = getDeletedAttachmentIds();
           }
 
           if (delta.users.length > 0 || removedUserIds.length > 0) {
             const removedUserSet = new Set(removedUserIds);
             const deltaUserMap = new Map(
-              delta.users.filter(u => !deletedUserIds.has(u.id)).map(u => [u.id, sanitizeUserAtribuicoes(u)])
+              delta.users.filter(u => !activeDeletedUserIds.has(u.id)).map(u => [u.id, sanitizeUserAtribuicoes(u)])
             );
-            setUsers(prev => {
-              const next: User[] = [];
-              const seen = new Set<string>();
-              prev.forEach(local => {
-                if (deletedUserIds.has(local.id) || removedUserSet.has(local.id)) return;
-                const du = deltaUserMap.get(local.id);
-                next.push(du || local);
-                seen.add(local.id);
-              });
-              deltaUserMap.forEach((du, id) => {
-                if (!seen.has(id)) {
-                  next.push(du);
-                  seen.add(id);
-                }
-              });
-              return next;
+            const nextUsers: User[] = [];
+            const seen = new Set<string>();
+            usersRef.current.forEach(local => {
+              if (activeDeletedUserIds.has(local.id) || removedUserSet.has(local.id)) return;
+              const du = deltaUserMap.get(local.id);
+              nextUsers.push(du || local);
+              seen.add(local.id);
             });
+            deltaUserMap.forEach((du, id) => {
+              if (!seen.has(id)) {
+                nextUsers.push(du);
+                seen.add(id);
+              }
+            });
+            usersRef.current = nextUsers;
+            setUsers(nextUsers);
           }
 
           if (delta.vehicles.length > 0 || removedVehIds.length > 0) {
             const removedVehSet = new Set(removedVehIds);
             const deltaVehMap = new Map(
-              delta.vehicles.filter(v => !deletedVehIds.has(v.id)).map(v => [v.id, normalizeVehicle(v)])
+              delta.vehicles.filter(v => !activeDeletedVehIds.has(v.id)).map(v => [v.id, normalizeVehicle(v)])
             );
-            setVehicles(prev => {
-              const next: Vehicle[] = [];
-              const seen = new Set<string>();
-              prev.forEach(local => {
-                if (deletedVehIds.has(local.id) || removedVehSet.has(local.id)) return;
-                const dv = deltaVehMap.get(local.id);
-                if (!dv) {
-                  next.push(local);
-                  seen.add(local.id);
-                  return;
-                }
-                const localEqMap = new Map((local.equipments || []).map(e => [e.id, e]));
-                const mergedEqs: VehicleEquipment[] = (dv.equipments || [])
-                  .filter(e => !deletedEqIds.has(e.id))
-                  .map(re => {
-                    const le = localEqMap.get(re.id);
-                    return {
-                      ...re,
-                      fileUrl: re.fileUrl || le?.fileUrl || undefined,
-                      dataUrl: re.dataUrl || re.fileUrl || le?.dataUrl || le?.fileUrl || undefined,
-                    };
-                  });
-                const localAttMap = new Map((local.attachments || []).map(a => [a.id, a]));
-                const mergedAtts: VehicleAttachment[] = (dv.attachments || [])
-                  .filter(a => !deletedAttIds.has(a.id))
-                  .map(ra => {
-                    const la = localAttMap.get(ra.id);
-                    return {
-                      ...ra,
-                      dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
-                    };
-                  });
-                const mergedDocs: any = { ...(dv.documents || {}) };
-                const excluded = dv.excludedDocuments || [];
-                Object.keys(mergedDocs).forEach(dk => {
-                  if (dk === '_vacuumReadings' || dk === '_excludedDocuments') return;
-                  if (excluded.includes(dk)) {
-                    mergedDocs[dk] = null;
-                    return;
-                  }
-                  const rd = mergedDocs[dk];
-                  const ld = (local.documents as any)?.[dk];
-                  if (rd && !rd.fileUrl && ld?.fileUrl) {
-                    mergedDocs[dk] = {
-                      ...rd,
-                      fileUrl: ld.fileUrl,
-                      fileName: rd.fileName || ld.fileName,
-                      fileType: rd.fileType || ld.fileType,
-                      fileSize: rd.fileSize || ld.fileSize,
-                    };
-                  }
-                });
-                next.push({
-                  ...local,
-                  ...dv,
-                  documents: mergedDocs,
-                  attachments: mergedAtts,
-                  equipments: mergedEqs,
-                });
+            const nextVehicles: Vehicle[] = [];
+            const seen = new Set<string>();
+            vehiclesRef.current.forEach(local => {
+              if (activeDeletedVehIds.has(local.id) || removedVehSet.has(local.id)) return;
+              const dv = deltaVehMap.get(local.id);
+              if (!dv) {
+                nextVehicles.push(local);
                 seen.add(local.id);
-              });
-              deltaVehMap.forEach((dv, id) => {
-                if (!seen.has(id)) {
-                  next.push({
-                    ...dv,
-                    equipments: (dv.equipments || []).filter(e => !deletedEqIds.has(e.id)),
-                    attachments: (dv.attachments || []).filter(a => !deletedAttIds.has(a.id)),
-                  });
-                  seen.add(id);
-                }
-              });
-              persistVehicles(next);
-              return next;
-            });
-          }
-
-          if (delta.serviceOrders.length > 0 || removedSoIds.length > 0) {
-            const removedSoSet = new Set(removedSoIds);
-            const deltaSoMap = new Map(
-              delta.serviceOrders.filter(s => !deletedSoIds.has(s.id)).map(s => [s.id, s])
-            );
-            setServiceOrders(prev => {
-              const next: ServiceOrder[] = [];
-              const seen = new Set<string>();
-              prev.forEach(local => {
-                if (deletedSoIds.has(local.id) || removedSoSet.has(local.id)) return;
-                const dso = deltaSoMap.get(local.id);
-                if (!dso) {
-                  next.push(local);
-                  seen.add(local.id);
-                  return;
-                }
-                const localAttMap = new Map((local.attachments || []).map(a => [a.id, a]));
-                const mergedAtts = (dso.attachments || []).map(ra => {
+                return;
+              }
+              const localEqMap = new Map((local.equipments || []).map(e => [e.id, e]));
+              const mergedEqs: VehicleEquipment[] = (dv.equipments || [])
+                .filter(e => !activeDeletedEqIds.has(e.id))
+                .map(re => {
+                  const le = localEqMap.get(re.id);
+                  return {
+                    ...re,
+                    fileUrl: re.fileUrl || le?.fileUrl || undefined,
+                    dataUrl: re.dataUrl || re.fileUrl || le?.dataUrl || le?.fileUrl || undefined,
+                  };
+                });
+              const localAttMap = new Map((local.attachments || []).map(a => [a.id, a]));
+              const mergedAtts: VehicleAttachment[] = (dv.attachments || [])
+                .filter(a => !activeDeletedAttIds.has(a.id))
+                .map(ra => {
                   const la = localAttMap.get(ra.id);
                   return {
                     ...ra,
                     dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
                   };
                 });
-                next.push({
-                  ...local,
-                  ...dso,
-                  attachments: mergedAtts.length > 0 ? mergedAtts : (local.attachments || []),
-                  images: (dso.images && dso.images.length > 0) ? dso.images : (local.images || []),
-                });
-                seen.add(local.id);
-              });
-              deltaSoMap.forEach((dso, id) => {
-                if (!seen.has(id)) {
-                  next.push(dso);
-                  seen.add(id);
+              const mergedDocs: any = { ...(dv.documents || {}) };
+              const excluded = dv.excludedDocuments || [];
+              Object.keys(mergedDocs).forEach(dk => {
+                if (dk === '_vacuumReadings' || dk === '_excludedDocuments') return;
+                if (excluded.includes(dk)) {
+                  mergedDocs[dk] = null;
+                  return;
+                }
+                const rd = mergedDocs[dk];
+                const ld = (local.documents as any)?.[dk];
+                if (rd && !rd.fileUrl && ld?.fileUrl) {
+                  mergedDocs[dk] = {
+                    ...rd,
+                    fileUrl: ld.fileUrl,
+                    fileName: rd.fileName || ld.fileName,
+                    fileType: rd.fileType || ld.fileType,
+                    fileSize: rd.fileSize || ld.fileSize,
+                  };
                 }
               });
-              persistServiceOrders(next);
-              return next;
+              nextVehicles.push({
+                ...local,
+                ...dv,
+                documents: mergedDocs,
+                attachments: mergedAtts,
+                equipments: mergedEqs,
+              });
+              seen.add(local.id);
             });
+            deltaVehMap.forEach((dv, id) => {
+              if (!seen.has(id)) {
+                nextVehicles.push({
+                  ...dv,
+                  equipments: (dv.equipments || []).filter(e => !activeDeletedEqIds.has(e.id)),
+                  attachments: (dv.attachments || []).filter(a => !activeDeletedAttIds.has(a.id)),
+                });
+                seen.add(id);
+              }
+            });
+            vehiclesRef.current = nextVehicles;
+            persistVehicles(nextVehicles);
+            setVehicles(nextVehicles);
+          }
+
+          if (delta.serviceOrders.length > 0 || removedSoIds.length > 0) {
+            const removedSoSet = new Set(removedSoIds);
+            const deltaSoMap = new Map(
+              delta.serviceOrders.filter(s => !activeDeletedSoIds.has(s.id)).map(s => [s.id, s])
+            );
+            const nextOrders: ServiceOrder[] = [];
+            const seen = new Set<string>();
+            serviceOrdersRef.current.forEach(local => {
+              if (activeDeletedSoIds.has(local.id) || removedSoSet.has(local.id)) return;
+              const dso = deltaSoMap.get(local.id);
+              if (!dso) {
+                nextOrders.push(local);
+                seen.add(local.id);
+                return;
+              }
+              const localAttMap = new Map((local.attachments || []).map(a => [a.id, a]));
+              const mergedAtts = (dso.attachments || []).map(ra => {
+                const la = localAttMap.get(ra.id);
+                return {
+                  ...ra,
+                  dataUrl: (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || ''),
+                };
+              });
+              nextOrders.push({
+                ...local,
+                ...dso,
+                attachments: mergedAtts.length > 0 ? mergedAtts : (local.attachments || []),
+                images: (dso.images && dso.images.length > 0) ? dso.images : (local.images || []),
+              });
+              seen.add(local.id);
+            });
+            deltaSoMap.forEach((dso, id) => {
+              if (!seen.has(id)) {
+                nextOrders.push(dso);
+                seen.add(id);
+              }
+            });
+            serviceOrdersRef.current = nextOrders;
+            persistServiceOrders(nextOrders);
+            setServiceOrders(nextOrders);
           }
 
           if (delta.notifications) {
-            const remoteNotifsClean = delta.notifications.filter(n => !deletedNotifIds.has(n.id));
+            const remoteNotifsClean = delta.notifications.filter(n => !activeDeletedNotifIds.has(n.id));
             const remoteNotifMap = new Map(remoteNotifsClean.map(n => [n.id, n]));
-            setNotifications(prev => {
-              const result: SystemNotification[] = [];
-              const seenIds = new Set<string>();
-              prev.forEach(local => {
-                if (deletedNotifIds.has(local.id)) return;
-                const rn = remoteNotifMap.get(local.id);
-                if (!rn) {
-                  if (local.id.startsWith('notif-auto-')) {
-                    result.push(local);
-                    seenIds.add(local.id);
-                  }
-                  return;
+            const nextNotifs: SystemNotification[] = [];
+            const seenIds = new Set<string>();
+            notificationsRef.current.forEach(local => {
+              if (activeDeletedNotifIds.has(local.id)) return;
+              const rn = remoteNotifMap.get(local.id);
+              if (!rn) {
+                if (local.id.startsWith('notif-auto-')) {
+                  nextNotifs.push(local);
+                  seenIds.add(local.id);
                 }
-                result.push({ ...rn, read: Boolean(local.read || rn.read) });
-                seenIds.add(local.id);
-              });
-              remoteNotifsClean.forEach(rn => {
-                if (!seenIds.has(rn.id)) {
-                  result.push(rn);
-                  seenIds.add(rn.id);
-                }
-              });
-              return result;
+                return;
+              }
+              nextNotifs.push({ ...rn, read: Boolean(local.read || rn.read) });
+              seenIds.add(local.id);
             });
+            remoteNotifsClean.forEach(rn => {
+              if (!seenIds.has(rn.id)) {
+                nextNotifs.push(rn);
+                seenIds.add(rn.id);
+              }
+            });
+            notificationsRef.current = nextNotifs;
+            setNotifications(nextNotifs);
           }
 
           if (delta.settings) {
             markPendingSettings(false);
-            setSettings(prev => ({ ...prev, ...delta.settings! }));
+            const nextSettings = { ...settingsRef.current, ...delta.settings };
+            settingsRef.current = nextSettings;
+            setSettings(nextSettings);
           }
         } else {
           // Only remote removals detected by digest
           if (removedUserIds.length > 0) {
             const removedUserSet = new Set(removedUserIds);
-            setUsers(prev => prev.filter(u => !removedUserSet.has(u.id)));
+            const nextUsers = usersRef.current.filter(u => !removedUserSet.has(u.id));
+            usersRef.current = nextUsers;
+            setUsers(nextUsers);
           }
           if (removedVehIds.length > 0) {
             const removedVehSet = new Set(removedVehIds);
-            setVehicles(prev => {
-              const next = prev.filter(v => !removedVehSet.has(v.id));
-              persistVehicles(next);
-              return next;
-            });
+            const nextVehicles = vehiclesRef.current.filter(v => !removedVehSet.has(v.id));
+            vehiclesRef.current = nextVehicles;
+            persistVehicles(nextVehicles);
+            setVehicles(nextVehicles);
           }
           if (removedSoIds.length > 0) {
             const removedSoSet = new Set(removedSoIds);
-            setServiceOrders(prev => prev.filter(s => !removedSoSet.has(s.id)));
+            const nextOrders = serviceOrdersRef.current.filter(s => !removedSoSet.has(s.id));
+            serviceOrdersRef.current = nextOrders;
+            persistServiceOrders(nextOrders);
+            setServiceOrders(nextOrders);
           }
         }
 
         saveCloudKnownIds({
-          vehicles: digest.vehicles.map(v => v.id).filter(id => !deletedVehIds.has(id)),
-          serviceOrders: digest.serviceOrders.map(s => s.id).filter(id => !deletedSoIds.has(id)),
-          users: digest.users.map(u => u.id).filter(id => !deletedUserIds.has(id)),
-          notifications: digest.notifications.map(n => n.id).filter(id => !deletedNotifIds.has(id)),
+          vehicles: digest.vehicles.map(v => v.id).filter(id => !activeDeletedVehIds.has(id)),
+          serviceOrders: digest.serviceOrders.map(s => s.id).filter(id => !activeDeletedSoIds.has(id)),
+          users: digest.users.map(u => u.id).filter(id => !activeDeletedUserIds.has(id)),
+          notifications: digest.notifications.map(n => n.id).filter(id => !activeDeletedNotifIds.has(id)),
           initialized: true,
         });
       } catch (err: any) {
@@ -2016,70 +2106,69 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           addCloudKnownId('vehicles', veh.id);
 
+          const pending = loadPendingSync();
+          const existing = vehiclesRef.current.find(v => v.id === veh.id);
           let needsFullBlobFetch = false;
-          setVehicles(prev => {
-            const existing = prev.find(v => v.id === veh.id);
-            const pending = loadPendingSync();
 
-            if (existing) {
-              const localMs = parseTimestampMs(existing.updatedAt);
-              const remoteMs = parseTimestampMs(veh.updatedAt);
-              if (pending.vehicles.includes(veh.id) && localMs > remoteMs) {
-                return prev;
-              }
-
-              const next = prev.map(localV => {
-                if (localV.id !== veh.id) return localV;
-
-                const localEqMap = new Map((localV.equipments || []).map(e => [e.id, e]));
-                const mergedEquipments: VehicleEquipment[] = (veh.equipments || [])
-                  .filter(e => !deletedEqIds.has(e.id))
-                  .map(re => {
-                    const le = localEqMap.get(re.id);
-                    const fileUrl = re.fileUrl || le?.fileUrl;
-                    const dataUrl = re.dataUrl || le?.dataUrl || le?.fileUrl;
-                    if ((re as any).hasFile && !fileUrl && !dataUrl) needsFullBlobFetch = true;
-                    return { ...re, fileUrl, dataUrl };
-                  });
-
-                const localAttMap = new Map((localV.attachments || []).map(a => [a.id, a]));
-                const mergedAttachments: VehicleAttachment[] = (veh.attachments || [])
-                  .filter(a => !deletedAttIds.has(a.id))
-                  .map(ra => {
-                    const la = localAttMap.get(ra.id);
-                    const dataUrl = (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || '');
-                    if ((ra as any).hasFile && !dataUrl) needsFullBlobFetch = true;
-                    return { ...ra, dataUrl };
-                  });
-
-                const mergedDocs: any = { ...(veh.documents || {}) };
-                const excluded = veh.excludedDocuments || [];
-                Object.keys(mergedDocs).forEach(dk => {
-                  if (excluded.includes(dk)) {
-                    mergedDocs[dk] = null;
-                    return;
-                  }
-                  const rd = mergedDocs[dk];
-                  const ld = (localV.documents as any)?.[dk];
-                  if (rd && !rd.fileUrl && ld?.fileUrl) {
-                    mergedDocs[dk] = { ...rd, fileUrl: ld.fileUrl };
-                  } else if (rd && rd.hasFile && !rd.fileUrl) {
-                    needsFullBlobFetch = true;
-                  }
-                });
-
-                return {
-                  ...localV,
-                  ...veh,
-                  documents: mergedDocs,
-                  equipments: mergedEquipments,
-                  attachments: mergedAttachments,
-                };
-              });
-              persistVehicles(next);
-              return next;
+          if (existing) {
+            const localMs = parseTimestampMs(existing.updatedAt);
+            const remoteMs = parseTimestampMs(veh.updatedAt);
+            if (pending.vehicles.includes(veh.id) && localMs > remoteMs) {
+              return;
             }
 
+            const localEqMap = new Map((existing.equipments || []).map(e => [e.id, e]));
+            const mergedEquipments: VehicleEquipment[] = (veh.equipments || [])
+              .filter(e => !deletedEqIds.has(e.id))
+              .map(re => {
+                const le = localEqMap.get(re.id);
+                const fileUrl = re.fileUrl || le?.fileUrl;
+                const dataUrl = re.dataUrl || le?.dataUrl || le?.fileUrl;
+                if ((re as any).hasFile && !fileUrl && !dataUrl) needsFullBlobFetch = true;
+                return { ...re, fileUrl, dataUrl };
+              });
+
+            const localAttMap = new Map((existing.attachments || []).map(a => [a.id, a]));
+            const mergedAttachments: VehicleAttachment[] = (veh.attachments || [])
+              .filter(a => !deletedAttIds.has(a.id))
+              .map(ra => {
+                const la = localAttMap.get(ra.id);
+                const dataUrl = (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || '');
+                if ((ra as any).hasFile && !dataUrl) needsFullBlobFetch = true;
+                return { ...ra, dataUrl };
+              });
+
+            const mergedDocs: any = { ...(veh.documents || {}) };
+            const excluded = veh.excludedDocuments || [];
+            Object.keys(mergedDocs).forEach(dk => {
+              if (excluded.includes(dk)) {
+                mergedDocs[dk] = null;
+                return;
+              }
+              const rd = mergedDocs[dk];
+              const ld = (existing.documents as any)?.[dk];
+              if (rd && !rd.fileUrl && ld?.fileUrl) {
+                mergedDocs[dk] = { ...rd, fileUrl: ld.fileUrl };
+              } else if (rd && rd.hasFile && !rd.fileUrl) {
+                needsFullBlobFetch = true;
+              }
+            });
+
+            const next = vehiclesRef.current.map(localV =>
+              localV.id === veh.id
+                ? {
+                    ...localV,
+                    ...veh,
+                    documents: mergedDocs,
+                    equipments: mergedEquipments,
+                    attachments: mergedAttachments,
+                  }
+                : localV
+            );
+            vehiclesRef.current = next;
+            persistVehicles(next);
+            setVehicles(next);
+          } else {
             needsFullBlobFetch = true;
             const next = [
               {
@@ -2087,30 +2176,30 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 equipments: (veh.equipments || []).filter(e => !deletedEqIds.has(e.id)),
                 attachments: (veh.attachments || []).filter(a => !deletedAttIds.has(a.id)),
               },
-              ...prev,
+              ...vehiclesRef.current,
             ];
+            vehiclesRef.current = next;
             persistVehicles(next);
-            return next;
-          });
+            setVehicles(next);
+          }
 
           if (needsFullBlobFetch) {
             SupabaseService.fetchVehicleById(veh.id).then(fullVeh => {
               if (!fullVeh || !isMounted) return;
-              setVehicles(prev => {
-                const next = prev.map(v => v.id === fullVeh.id ? normalizeVehicle(fullVeh) : v);
-                persistVehicles(next);
-                return next;
-              });
+              const normalized = normalizeVehicle(fullVeh);
+              const next = vehiclesRef.current.map(v => v.id === fullVeh.id ? normalized : v);
+              vehiclesRef.current = next;
+              persistVehicles(next);
+              setVehicles(next);
             }).catch(() => {});
           }
         } else if (event === 'DELETE' && payload.old?.id) {
           addDeletedVehicleId(payload.old.id);
           removeCloudKnownId('vehicles', payload.old.id);
-          setVehicles(prev => {
-            const next = prev.filter(v => v.id !== payload.old.id);
-            persistVehicles(next);
-            return next;
-          });
+          const next = vehiclesRef.current.filter(v => v.id !== payload.old.id);
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         }
       },
       onVehicleDocumentChange: (event, payload) => {
@@ -2119,45 +2208,43 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (!row?.vehicle_id || !row?.doc_type) return;
 
         if (event === 'DELETE') {
-          setVehicles(prev => {
-            const next = prev.map(v => {
-              if (v.id !== row.vehicle_id) return v;
-              return {
-                ...v,
-                documents: { ...v.documents, [row.doc_type]: null },
-              };
-            });
-            persistVehicles(next);
-            return next;
+          const next = vehiclesRef.current.map(v => {
+            if (v.id !== row.vehicle_id) return v;
+            return {
+              ...v,
+              documents: { ...v.documents, [row.doc_type]: null },
+            };
           });
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         } else {
-          setVehicles(prev => {
-            const next = prev.map(v => {
-              if (v.id !== row.vehicle_id) return v;
-              return {
-                ...v,
-                documents: {
-                  ...v.documents,
-                  [row.doc_type]: {
-                    type: row.doc_type,
-                    number: row.number || undefined,
-                    issueDate: row.issue_date || undefined,
-                    expiryDate: row.expiry_date || '',
-                    status: row.status || 'valid',
-                    fileUrl: row.file_url || undefined,
-                    fileName: row.file_name || undefined,
-                    fileType: row.file_type || undefined,
-                    fileSize: row.file_size || undefined,
-                    notes: row.notes || undefined,
-                    uploadedAt: row.uploaded_at ? formatIsoToBrDate(row.uploaded_at) : undefined,
-                  },
+          const next = vehiclesRef.current.map(v => {
+            if (v.id !== row.vehicle_id) return v;
+            return {
+              ...v,
+              documents: {
+                ...v.documents,
+                [row.doc_type]: {
+                  type: row.doc_type,
+                  number: row.number || undefined,
+                  issueDate: row.issue_date || undefined,
+                  expiryDate: row.expiry_date || '',
+                  status: row.status || 'valid',
+                  fileUrl: row.file_url || undefined,
+                  fileName: row.file_name || undefined,
+                  fileType: row.file_type || undefined,
+                  fileSize: row.file_size || undefined,
+                  notes: row.notes || undefined,
+                  uploadedAt: row.uploaded_at ? formatIsoToBrDate(row.uploaded_at) : undefined,
                 },
-                excludedDocuments: (v.excludedDocuments || []).filter(d => d !== row.doc_type),
-              };
-            });
-            persistVehicles(next);
-            return next;
+              },
+              excludedDocuments: (v.excludedDocuments || []).filter(d => d !== row.doc_type),
+            };
           });
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         }
       },
       onVehicleAttachmentChange: (event, payload) => {
@@ -2167,13 +2254,12 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         if (event === 'DELETE') {
           addDeletedAttachmentId(row.id);
-          setVehicles(prev => {
-            const next = prev.map(v => v.id === row.vehicle_id
-              ? { ...v, attachments: (v.attachments || []).filter(a => a.id !== row.id) }
-              : v);
-            persistVehicles(next);
-            return next;
-          });
+          const next = vehiclesRef.current.map(v => v.id === row.vehicle_id
+            ? { ...v, attachments: (v.attachments || []).filter(a => a.id !== row.id) }
+            : v);
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         } else if (!getDeletedAttachmentIds().has(row.id)) {
           const att: VehicleAttachment = {
             id: row.id,
@@ -2189,21 +2275,20 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             uploadedBy: row.uploaded_by || 'Sistema',
             uploadedAt: row.uploaded_at ? formatIsoToBrDate(row.uploaded_at) : '',
           };
-          setVehicles(prev => {
-            const next = prev.map(v => {
-              if (v.id !== row.vehicle_id) return v;
-              const existing = v.attachments || [];
-              const exists = existing.some(a => a.id === att.id);
-              return {
-                ...v,
-                attachments: exists
-                  ? existing.map(a => a.id === att.id ? { ...a, ...att, dataUrl: att.dataUrl || a.dataUrl } : a)
-                  : [att, ...existing],
-              };
-            });
-            persistVehicles(next);
-            return next;
+          const next = vehiclesRef.current.map(v => {
+            if (v.id !== row.vehicle_id) return v;
+            const existing = v.attachments || [];
+            const exists = existing.some(a => a.id === att.id);
+            return {
+              ...v,
+              attachments: exists
+                ? existing.map(a => a.id === att.id ? { ...a, ...att, dataUrl: att.dataUrl || a.dataUrl } : a)
+                : [att, ...existing],
+            };
           });
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         }
       },
       onVehicleEquipmentChange: (event, payload) => {
@@ -2213,13 +2298,12 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         if (event === 'DELETE') {
           addDeletedEquipmentId(row.id);
-          setVehicles(prev => {
-            const next = prev.map(v => v.id === row.vehicle_id
-              ? { ...v, equipments: (v.equipments || []).filter(e => e.id !== row.id) }
-              : v);
-            persistVehicles(next);
-            return next;
-          });
+          const next = vehiclesRef.current.map(v => v.id === row.vehicle_id
+            ? { ...v, equipments: (v.equipments || []).filter(e => e.id !== row.id) }
+            : v);
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         } else if (!getDeletedEquipmentIds().has(row.id)) {
           const eq: VehicleEquipment = {
             id: row.id,
@@ -2239,21 +2323,20 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             uploadedBy: row.uploaded_by || 'Sistema',
             uploadedAt: row.uploaded_at ? formatIsoToBrDate(row.uploaded_at) : undefined,
           };
-          setVehicles(prev => {
-            const next = prev.map(v => {
-              if (v.id !== row.vehicle_id) return v;
-              const existing = v.equipments || [];
-              const exists = existing.some(e => e.id === eq.id);
-              return {
-                ...v,
-                equipments: exists
-                  ? existing.map(e => e.id === eq.id ? { ...e, ...eq, fileUrl: eq.fileUrl || e.fileUrl, dataUrl: eq.dataUrl || e.dataUrl } : e)
-                  : [eq, ...existing],
-              };
-            });
-            persistVehicles(next);
-            return next;
+          const next = vehiclesRef.current.map(v => {
+            if (v.id !== row.vehicle_id) return v;
+            const existing = v.equipments || [];
+            const exists = existing.some(e => e.id === eq.id);
+            return {
+              ...v,
+              equipments: exists
+                ? existing.map(e => e.id === eq.id ? { ...e, ...eq, fileUrl: eq.fileUrl || e.fileUrl, dataUrl: eq.dataUrl || e.dataUrl } : e)
+                : [eq, ...existing],
+            };
           });
+          vehiclesRef.current = next;
+          persistVehicles(next);
+          setVehicles(next);
         }
       },
       onServiceOrderChange: (event, payload) => {
@@ -2266,41 +2349,90 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return;
           }
           addCloudKnownId('serviceOrders', so.id);
+          const pending = loadPendingSync();
+          const existing = serviceOrdersRef.current.find(o => o.id === so.id);
           let needsBlobHydration = (so.attachments || []).some((a: any) => a?.hasFile && !a.dataUrl);
-          setServiceOrders(prev => {
-            const pending = loadPendingSync();
-            const existing = prev.find(o => o.id === so.id);
-            if (existing) {
-              if (pending.serviceOrders.includes(so.id) && parseTimestampMs(existing.updatedAt) > parseTimestampMs(so.updatedAt)) {
-                return prev;
-              }
-              const localAttMap = new Map((existing.attachments || []).map(a => [a.id, a]));
-              const mergedAtts = (so.attachments || []).map(ra => {
-                const la = localAttMap.get(ra.id);
-                const dataUrl = (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || '');
-                if ((ra as any).hasFile && !dataUrl) needsBlobHydration = true;
-                return { ...ra, dataUrl };
-              });
-              return prev.map(o => o.id === so.id ? {
-                ...o,
-                ...so,
-                attachments: mergedAtts.length > 0 ? mergedAtts : o.attachments,
-                images: (so.images && so.images.length > 0) ? so.images : o.images,
-              } : o);
+
+          if (existing) {
+            if (pending.serviceOrders.includes(so.id) && parseTimestampMs(existing.updatedAt) > parseTimestampMs(so.updatedAt)) {
+              return;
             }
-            return [so, ...prev];
-          });
+            const localAttMap = new Map((existing.attachments || []).map(a => [a.id, a]));
+            const mergedAtts = (so.attachments || []).map(ra => {
+              const la = localAttMap.get(ra.id);
+              const dataUrl = (ra.dataUrl && ra.dataUrl.length > 0) ? ra.dataUrl : (la?.dataUrl || '');
+              if ((ra as any).hasFile && !dataUrl) needsBlobHydration = true;
+              return { ...ra, dataUrl };
+            });
+            const next = serviceOrdersRef.current.map(o => o.id === so.id ? {
+              ...o,
+              ...so,
+              attachments: mergedAtts.length > 0 ? mergedAtts : o.attachments,
+              images: (so.images && so.images.length > 0) ? so.images : o.images,
+            } : o);
+            serviceOrdersRef.current = next;
+            persistServiceOrders(next);
+            setServiceOrders(next);
+          } else {
+            const next = [so, ...serviceOrdersRef.current];
+            serviceOrdersRef.current = next;
+            persistServiceOrders(next);
+            setServiceOrders(next);
+          }
 
           if (needsBlobHydration) {
             SupabaseService.fetchServiceOrderById(so.id).then(fullSo => {
               if (!fullSo || !isMounted) return;
-              setServiceOrders(prev => prev.map(o => o.id === fullSo.id ? fullSo : o));
+              const next = serviceOrdersRef.current.map(o => o.id === fullSo.id ? fullSo : o);
+              serviceOrdersRef.current = next;
+              persistServiceOrders(next);
+              setServiceOrders(next);
             }).catch(() => {});
           }
         } else if (event === 'DELETE' && payload.old?.id) {
           addDeletedServiceOrderId(payload.old.id);
           removeCloudKnownId('serviceOrders', payload.old.id);
-          setServiceOrders(prev => prev.filter(o => o.id !== payload.old.id));
+          const next = serviceOrdersRef.current.filter(o => o.id !== payload.old.id);
+          serviceOrdersRef.current = next;
+          persistServiceOrders(next);
+          setServiceOrders(next);
+        }
+      },
+      onServiceOrderAttachmentChange: (event, payload) => {
+        if (!isMounted) return;
+        const row = event === 'DELETE' ? payload.old : payload.new;
+        if (!row?.id || !row?.service_order_id) return;
+        if (event === 'DELETE') {
+          const next = serviceOrdersRef.current.map(o =>
+            o.id === row.service_order_id
+              ? { ...o, attachments: (o.attachments || []).filter(a => a.id !== row.id) }
+              : o
+          );
+          serviceOrdersRef.current = next;
+          persistServiceOrders(next);
+          setServiceOrders(next);
+        } else {
+          const att: OSAttachment = {
+            id: row.id,
+            name: row.name,
+            dataUrl: row.data_url || '',
+            type: row.type || row.file_type || 'image/jpeg',
+            size: row.size ?? row.file_size ?? 0,
+          };
+          const next = serviceOrdersRef.current.map(o => {
+            if (o.id !== row.service_order_id) return o;
+            const existing = o.attachments || [];
+            const exists = existing.some(a => a.id === att.id);
+            return {
+              ...o,
+              attachments: exists
+                ? existing.map(a => a.id === att.id ? { ...a, ...att, dataUrl: att.dataUrl || a.dataUrl } : a)
+                : [...existing, att],
+            };
+          });
+          serviceOrdersRef.current = next;
+          persistServiceOrders(next);
+          setServiceOrders(next);
         }
       },
       onUserChange: (event, payload) => {
@@ -2310,21 +2442,26 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const u = sanitizeUserAtribuicoes(toFrontendUser(payload.new));
           if (deletedUserIds.has(u.id)) return;
           addCloudKnownId('users', u.id);
-          setUsers(prev => {
-            const pending = loadPendingSync();
-            const existing = prev.find(user => user.id === u.id);
-            if (existing) {
-              if (pending.users.includes(u.id) && parseTimestampMs(existing.updatedAt) > parseTimestampMs(u.updatedAt)) {
-                return prev;
-              }
-              return prev.map(user => user.id === u.id ? u : user);
+          const pending = loadPendingSync();
+          const existing = usersRef.current.find(user => user.id === u.id);
+          if (existing) {
+            if (pending.users.includes(u.id) && parseTimestampMs(existing.updatedAt) > parseTimestampMs(u.updatedAt)) {
+              return;
             }
-            return [u, ...prev];
-          });
+            const next = usersRef.current.map(user => user.id === u.id ? u : user);
+            usersRef.current = next;
+            setUsers(next);
+          } else {
+            const next = [u, ...usersRef.current];
+            usersRef.current = next;
+            setUsers(next);
+          }
         } else if (event === 'DELETE' && payload.old?.id) {
           addDeletedUserId(payload.old.id);
           removeCloudKnownId('users', payload.old.id);
-          setUsers(prev => prev.filter(user => user.id !== payload.old.id));
+          const next = usersRef.current.filter(user => user.id !== payload.old.id);
+          usersRef.current = next;
+          setUsers(next);
         }
       },
       onNotificationChange: (event, payload) => {
@@ -2333,17 +2470,18 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const n = toFrontendNotification(payload.new);
           if (getDeletedNotificationIds().has(n.id)) return;
           addCloudKnownId('notifications', n.id);
-          setNotifications(prev => {
-            const existing = prev.find(x => x.id === n.id);
-            if (existing) {
-              return prev.map(x => x.id === n.id ? { ...n, read: Boolean(x.read || n.read) } : x);
-            }
-            return [n, ...prev];
-          });
+          const existing = notificationsRef.current.find(x => x.id === n.id);
+          const next = existing
+            ? notificationsRef.current.map(x => x.id === n.id ? { ...n, read: Boolean(x.read || n.read) } : x)
+            : [n, ...notificationsRef.current];
+          notificationsRef.current = next;
+          setNotifications(next);
         } else if (event === 'DELETE' && payload.old?.id) {
           addDeletedNotificationId(payload.old.id);
           removeCloudKnownId('notifications', payload.old.id);
-          setNotifications(prev => prev.filter(n => n.id !== payload.old.id));
+          const next = notificationsRef.current.filter(n => n.id !== payload.old.id);
+          notificationsRef.current = next;
+          setNotifications(next);
         }
       },
       onSettingsChange: (event, payload) => {
@@ -2354,7 +2492,9 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (pending.settings && parseTimestampMs(settingsRef.current.updatedAt) > parseTimestampMs(remoteSettings.updatedAt)) {
             return;
           }
-          setSettings(prev => ({ ...prev, ...remoteSettings }));
+          const next = { ...settingsRef.current, ...remoteSettings };
+          settingsRef.current = next;
+          setSettings(next);
         }
       },
       onAuditDelete: (tombstone) => {
@@ -2363,10 +2503,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     });
 
-    // 3. Verificação inteligente periódica a cada 30 segundos (digest ~1KB -> delta sync apenas do que mudou)
+    // 3. Verificação inteligente periódica a cada 10 segundos (digest ~1KB -> delta sync apenas do que mudou)
     const interval = setInterval(() => {
       if (isMounted) checkDigestAndSyncIfNeeded();
-    }, 30000);
+    }, 10000);
 
     // 4. Verificação imediata ao retornar à aba/janela ou reconectar internet (deduplicada por cooldown)
     const handleFocus = () => {
@@ -2472,7 +2612,9 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       avatarColor: '#f97316',
     });
 
-    setUsers(prev => [newAdmin, ...prev]);
+    const nextUsers = [newAdmin, ...usersRef.current];
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
     setCurrentUser(newAdmin);
     setIsAuthenticated(true);
     sessionStorage.setItem('gestao_frotas_session_auth', 'true');
@@ -2508,7 +2650,7 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const switchUser = (userId: string) => {
-    const found = users.find(u => u.id === userId);
+    const found = usersRef.current.find(u => u.id === userId);
     if (found) {
       setCurrentUser(found);
     }
@@ -2534,7 +2676,9 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                    userData.role === 'Mecânico' ? '#6366f1' :
                    userData.role === 'Monitor' ? '#06b6d4' : '#64748b'
     });
-    setUsers(prev => [sanitized, ...prev]);
+    const nextUsers = [sanitized, ...usersRef.current];
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
     markPendingUpsert('users', sanitized.id);
     if (!SupabaseService.isRestricted()) {
       SupabaseService.upsertUser(sanitized)
@@ -2553,12 +2697,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const updateUser = (id: string, updates: Partial<User>) => {
     if (currentUser && currentUser.role !== 'Administrador') {
-      // Non-administrators can only update their own phone or password via MyProfile
       if (currentUser.id !== id) {
         console.warn('Operação negada: Apenas o Administrador pode alterar dados de outros usuários.');
         return;
       }
-      // Non-admins cannot alter their role, name, email or atribuições
       updates = {
         phone: updates.phone,
         password: updates.password,
@@ -2566,30 +2708,29 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const nowIso = new Date().toISOString();
-    markPendingUpsert('users', id);
+    const updatedUsers = usersRef.current.map(u =>
+      u.id === id ? sanitizeUserAtribuicoes({ ...u, ...updates, updatedAt: nowIso }) : u
+    );
+    const target = updatedUsers.find(u => u.id === id);
+    usersRef.current = updatedUsers;
+    setUsers(updatedUsers);
 
-    setUsers(prev => {
-      const updated = prev.map(u => {
-        if (u.id !== id) return u;
-        return sanitizeUserAtribuicoes({ ...u, ...updates, updatedAt: nowIso });
-      });
-      const target = updated.find(u => u.id === id);
-      if (target && !SupabaseService.isRestricted()) {
-        SupabaseService.upsertUser(target)
-          .then(ok => {
-            if (ok) {
-              clearPendingUpsert('users', id);
-              addCloudKnownId('users', id);
-            }
-          })
-          .catch(err => {
-            console.debug('Supabase update user notice:', err?.message);
-          });
-      }
-      return updated;
-    });
     if (currentUser && currentUser.id === id) {
       setCurrentUser(prev => prev ? sanitizeUserAtribuicoes({ ...prev, ...updates, updatedAt: nowIso }) : null);
+    }
+
+    markPendingUpsert('users', id);
+    if (target && !SupabaseService.isRestricted()) {
+      SupabaseService.upsertUser(target)
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('users', id);
+            addCloudKnownId('users', id);
+          }
+        })
+        .catch(err => {
+          console.debug('Supabase update user notice:', err?.message);
+        });
     }
   };
 
@@ -2602,7 +2743,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     removeCloudKnownId('users', id);
     addPendingDelete({ type: 'user', id });
 
-    setUsers(prev => prev.filter(u => u.id !== id));
+    const nextUsers = usersRef.current.filter(u => u.id !== id);
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
+
     if (!SupabaseService.isRestricted()) {
       SupabaseService.deleteUser(id)
         .then(ok => {
@@ -2629,12 +2773,12 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       attachments: vehicleData.attachments || [],
       documents: vehicleData.documents || ({} as any),
     };
+    const nextVehicles = [newVehicle, ...vehiclesRef.current];
+    vehiclesRef.current = nextVehicles;
+    persistVehicles(nextVehicles);
+    setVehicles(nextVehicles);
+
     markPendingUpsert('vehicles', newVehicle.id);
-    setVehicles(prev => {
-      const updated = [newVehicle, ...prev];
-      persistVehicles(updated);
-      return updated;
-    });
     if (!SupabaseService.isRestricted()) {
       SupabaseService.upsertVehicle(newVehicle)
         .then(ok => {
@@ -2657,25 +2801,27 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const nowIso = new Date().toISOString();
     const hasSubtableUpdate = Boolean(updates.documents || updates.attachments || updates.equipments);
+    const updatedVehicles = vehiclesRef.current.map(v =>
+      v.id === id ? { ...v, ...updates, updatedAt: nowIso } : v
+    );
+    const target = updatedVehicles.find(v => v.id === id);
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
     markPendingUpsert('vehicles', id);
-    setVehicles(prev => {
-      const updated = prev.map(v => v.id === id ? { ...v, ...updates, updatedAt: nowIso } : v);
-      persistVehicles(updated);
-      const target = updated.find(v => v.id === id);
-      if (target && !SupabaseService.isRestricted()) {
-        SupabaseService.upsertVehicle(target, { syncSubtables: hasSubtableUpdate })
-          .then(ok => {
-            if (ok) {
-              clearPendingUpsert('vehicles', id);
-              addCloudKnownId('vehicles', id);
-            }
-          })
-          .catch(err => {
-            console.debug('Supabase update vehicle background notice:', err?.message);
-          });
-      }
-      return updated;
-    });
+    if (target && !SupabaseService.isRestricted()) {
+      SupabaseService.upsertVehicle(target, { syncSubtables: hasSubtableUpdate })
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('vehicles', id);
+            addCloudKnownId('vehicles', id);
+          }
+        })
+        .catch(err => {
+          console.debug('Supabase update vehicle background notice:', err?.message);
+        });
+    }
   };
 
   const deleteVehicle = (id: string) => {
@@ -2683,16 +2829,15 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       console.warn('Operação negada: Apenas Administrador pode excluir veículos.');
       return;
     }
-    // Track deleted vehicle ID permanently so it NEVER returns upon refresh or cache sync
     addDeletedVehicleId(id);
     removeCloudKnownId('vehicles', id);
     addPendingDelete({ type: 'vehicle', id });
 
-    setVehicles(prev => {
-      const updated = prev.filter(v => v.id !== id);
-      persistVehicles(updated);
-      return updated;
-    });
+    const updatedVehicles = vehiclesRef.current.filter(v => v.id !== id);
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
     if (!SupabaseService.isRestricted()) {
       SupabaseService.deleteVehicle(id)
         .then(ok => {
@@ -2704,24 +2849,6 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  const syncVehicleToSupabase = (vehicleId: string, updatedVehiclesList: Vehicle[], syncSubtables = false) => {
-    markPendingUpsert('vehicles', vehicleId);
-    if (SupabaseService.isRestricted()) return;
-    const target = updatedVehiclesList.find(v => v.id === vehicleId);
-    if (target) {
-      SupabaseService.upsertVehicle(target, { syncSubtables })
-        .then(ok => {
-          if (ok) {
-            clearPendingUpsert('vehicles', vehicleId);
-            addCloudKnownId('vehicles', vehicleId);
-          }
-        })
-        .catch(err => {
-          console.debug('Supabase sync vehicle notice:', err?.message);
-        });
-    }
-  };
-
   const updateVehicleDocument = (vehicleId: string, docType: DocumentType, expiryDate: string, number?: string) => {
     if (currentUser && currentUser.role !== 'Administrador') {
       console.warn('Operação negada: Apenas Administrador pode atualizar datas de documentos.');
@@ -2729,45 +2856,54 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const nowIso = new Date().toISOString();
     let savedDoc: any = null;
+    let targetVehicle: Vehicle | undefined;
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const diffDays = getDaysDifference(expiryDate);
-        
-        let status: 'valid' | 'expiring' | 'expired' = 'valid';
-        if (diffDays < 0) {
-          status = 'expired';
-        } else if (diffDays <= settings.daysThreshold) {
-          status = 'expiring';
-        }
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const diffDays = getDaysDifference(expiryDate);
+      let status: 'valid' | 'expiring' | 'expired' = 'valid';
+      if (diffDays < 0) {
+        status = 'expired';
+      } else if (diffDays <= settingsRef.current.daysThreshold) {
+        status = 'expiring';
+      }
 
-        const existingDoc = v.documents[docType];
-        const nextDoc = {
-          ...(existingDoc || {}),
-          type: docType,
-          expiryDate,
-          number: number !== undefined ? number : existingDoc?.number,
-          status,
-        };
-        savedDoc = nextDoc;
+      const existingDoc = v.documents[docType];
+      const nextDoc = {
+        ...(existingDoc || {}),
+        type: docType,
+        expiryDate,
+        number: number !== undefined ? number : existingDoc?.number,
+        status,
+      };
+      savedDoc = nextDoc;
 
-        const updatedDocs = {
-          ...v.documents,
-          [docType]: nextDoc,
-        };
-        const updatedExcluded = (v.excludedDocuments || []).filter(d => d !== docType);
-        return { ...v, documents: updatedDocs, excludedDocuments: updatedExcluded, updatedAt: nowIso };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+      const updatedDocs = {
+        ...v.documents,
+        [docType]: nextDoc,
+      };
+      const updatedExcluded = (v.excludedDocuments || []).filter(d => d !== docType);
+      const nextVeh = { ...v, documents: updatedDocs, excludedDocuments: updatedExcluded, updatedAt: nowIso };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
-    if (savedDoc && !SupabaseService.isRestricted()) {
-      SupabaseService.saveVehicleDocument(vehicleId, docType, savedDoc).catch(err => {
-        console.debug('Aviso ao sincronizar documento com Supabase:', err?.message);
-      });
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
+    if (savedDoc && targetVehicle && !SupabaseService.isRestricted()) {
+      SupabaseService.saveVehicleDocument(vehicleId, docType, savedDoc, targetVehicle)
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('vehicles', vehicleId);
+            addCloudKnownId('vehicles', vehicleId);
+          }
+        })
+        .catch(err => {
+          console.debug('Aviso ao sincronizar documento com Supabase:', err?.message);
+        });
     }
   };
 
@@ -2791,76 +2927,93 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nowIso = new Date().toISOString();
     let createdAttachment: VehicleAttachment | null = null;
     let savedDoc: any = null;
+    let targetVehicle: Vehicle | undefined;
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const existingDoc = v.documents[docType];
-        const effectiveExpiry = data.expiryDate || existingDoc?.expiryDate || '';
-        const diffDays = getDaysDifference(effectiveExpiry);
-        
-        let status: 'valid' | 'expiring' | 'expired' = 'valid';
-        if (diffDays < 0) {
-          status = 'expired';
-        } else if (diffDays <= settings.daysThreshold) {
-          status = 'expiring';
-        }
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const existingDoc = v.documents[docType];
+      const effectiveExpiry = data.expiryDate || existingDoc?.expiryDate || '';
+      const diffDays = getDaysDifference(effectiveExpiry);
 
-        const newDoc = {
-          type: docType,
-          expiryDate: effectiveExpiry,
-          number: data.number || existingDoc?.number,
-          notes: data.notes || existingDoc?.notes,
-          fileUrl: data.fileUrl || existingDoc?.fileUrl,
-          fileName: data.fileName || existingDoc?.fileName,
-          fileType: data.fileType || existingDoc?.fileType,
-          fileSize: data.fileSize || existingDoc?.fileSize,
-          uploadedAt: data.fileUrl ? new Date().toLocaleDateString('pt-BR') : existingDoc?.uploadedAt,
-          status,
+      let status: 'valid' | 'expiring' | 'expired' = 'valid';
+      if (diffDays < 0) {
+        status = 'expired';
+      } else if (diffDays <= settingsRef.current.daysThreshold) {
+        status = 'expiring';
+      }
+
+      const newDoc = {
+        type: docType,
+        expiryDate: effectiveExpiry,
+        number: data.number || existingDoc?.number,
+        notes: data.notes || existingDoc?.notes,
+        fileUrl: data.fileUrl || existingDoc?.fileUrl,
+        fileName: data.fileName || existingDoc?.fileName,
+        fileType: data.fileType || existingDoc?.fileType,
+        fileSize: data.fileSize || existingDoc?.fileSize,
+        uploadedAt: data.fileUrl ? new Date().toLocaleDateString('pt-BR') : existingDoc?.uploadedAt,
+        status,
+      };
+      savedDoc = newDoc;
+
+      const updatedDocs = {
+        ...v.documents,
+        [docType]: newDoc,
+      };
+
+      let updatedAttachments = v.attachments ? [...v.attachments] : [];
+      if (data.fileUrl && data.fileName) {
+        createdAttachment = {
+          id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+          name: data.fileName,
+          dataUrl: data.fileUrl,
+          fileType: data.fileType || 'application/pdf',
+          fileSize: data.fileSize || 0,
+          category: docType,
+          number: data.number,
+          expiryDate: data.expiryDate,
+          notes: data.notes,
+          uploadedAt: new Date().toLocaleDateString('pt-BR'),
+          uploadedBy: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Administrador',
         };
-        savedDoc = newDoc;
+        updatedAttachments = [createdAttachment, ...updatedAttachments];
+      }
 
-        const updatedDocs = {
-          ...v.documents,
-          [docType]: newDoc
-        };
-
-        // Also create/update an attachment entry if file was uploaded
-        let updatedAttachments = v.attachments ? [...v.attachments] : [];
-        if (data.fileUrl && data.fileName) {
-          createdAttachment = {
-            id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-            name: data.fileName,
-            dataUrl: data.fileUrl,
-            fileType: data.fileType || 'application/pdf',
-            fileSize: data.fileSize || 0,
-            category: docType,
-            number: data.number,
-            expiryDate: data.expiryDate,
-            notes: data.notes,
-            uploadedAt: new Date().toLocaleDateString('pt-BR'),
-            uploadedBy: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Administrador',
-          };
-          updatedAttachments = [createdAttachment, ...updatedAttachments];
-        }
-
-        const updatedExcluded = (v.excludedDocuments || []).filter(d => d !== docType);
-        return { ...v, documents: updatedDocs, attachments: updatedAttachments, excludedDocuments: updatedExcluded, updatedAt: nowIso };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+      const updatedExcluded = (v.excludedDocuments || []).filter(d => d !== docType);
+      const nextVeh = {
+        ...v,
+        documents: updatedDocs,
+        attachments: updatedAttachments,
+        excludedDocuments: updatedExcluded,
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
-    if (createdAttachment && !SupabaseService.isRestricted()) {
-      SupabaseService.saveVehicleAttachment(vehicleId, createdAttachment).catch(err => {
-        console.debug('Aviso ao sincronizar anexo com Supabase:', err?.message);
-      });
-    }
-    if (savedDoc && !SupabaseService.isRestricted()) {
-      SupabaseService.saveVehicleDocument(vehicleId, docType, savedDoc).catch(err => {
-        console.debug('Aviso ao sincronizar documento com Supabase:', err?.message);
-      });
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
+    if (targetVehicle && !SupabaseService.isRestricted()) {
+      Promise.all([
+        createdAttachment
+          ? SupabaseService.saveVehicleAttachment(vehicleId, createdAttachment, targetVehicle)
+          : Promise.resolve(true),
+        savedDoc
+          ? SupabaseService.saveVehicleDocument(vehicleId, docType, savedDoc, targetVehicle)
+          : Promise.resolve(true),
+      ])
+        .then(([attOk, docOk]) => {
+          if (attOk && docOk) {
+            clearPendingUpsert('vehicles', vehicleId);
+            addCloudKnownId('vehicles', vehicleId);
+          }
+        })
+        .catch(err => {
+          console.debug('Aviso ao sincronizar documento/anexo com Supabase:', err?.message);
+        });
     }
   };
 
@@ -2877,26 +3030,35 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       uploadedBy: attachment.uploadedBy || (currentUser ? `${currentUser.name} (${currentUser.role})` : 'Administrador'),
     };
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const existing = v.attachments || [];
-        return {
-          ...v,
-          attachments: [newAtt, ...existing],
-          updatedAt: nowIso,
-        };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+    let targetVehicle: Vehicle | undefined;
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const existing = v.attachments || [];
+      const nextVeh = {
+        ...v,
+        attachments: [newAtt, ...existing],
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
-    // Auto-sync attachment immediately to Supabase
-    if (!SupabaseService.isRestricted()) {
-      SupabaseService.saveVehicleAttachment(vehicleId, newAtt).catch(err => {
-        console.debug('Aviso ao salvar anexo no Supabase:', err?.message);
-      });
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
+    if (targetVehicle && !SupabaseService.isRestricted()) {
+      SupabaseService.saveVehicleAttachment(vehicleId, newAtt, targetVehicle)
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('vehicles', vehicleId);
+            addCloudKnownId('vehicles', vehicleId);
+          }
+        })
+        .catch(err => {
+          console.debug('Aviso ao salvar anexo no Supabase:', err?.message);
+        });
     }
   };
 
@@ -2907,28 +3069,33 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const nowIso = new Date().toISOString();
-    // Persist deleted attachment ID permanently so it NEVER returns from IDB or cache
     addDeletedAttachmentId(attachmentId);
     addPendingDelete({ type: 'attachment', vehicleId, attachmentId });
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        return {
-          ...v,
-          attachments: (v.attachments || []).filter(a => a.id !== attachmentId),
-          updatedAt: nowIso,
-        };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+    let targetVehicle: Vehicle | undefined;
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const nextVeh = {
+        ...v,
+        attachments: (v.attachments || []).filter(a => a.id !== attachmentId),
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
     if (!SupabaseService.isRestricted()) {
-      SupabaseService.deleteVehicleAttachment(vehicleId, attachmentId)
+      SupabaseService.deleteVehicleAttachment(vehicleId, attachmentId, targetVehicle)
         .then(ok => {
-          if (ok) clearPendingDelete({ type: 'attachment', attachmentId });
+          if (ok) {
+            clearPendingDelete({ type: 'attachment', attachmentId });
+            clearPendingUpsert('vehicles', vehicleId);
+          }
         })
         .catch(err => {
           console.debug('Aviso ao remover anexo do Supabase:', err?.message);
@@ -2946,58 +3113,56 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     addPendingDelete({ type: 'document', vehicleId, docType });
 
-    setVehicles(prev => {
-      const targetVehicle = prev.find(v => v.id === vehicleId);
-      if (targetVehicle && targetVehicle.attachments) {
-        targetVehicle.attachments
-          .filter(a => a.category === docType)
-          .forEach(a => {
-            addDeletedAttachmentId(a.id);
-            addPendingDelete({ type: 'attachment', vehicleId, attachmentId: a.id });
-            removedAttIds.push(a.id);
-          });
-      }
+    const targetVehicleBefore = vehiclesRef.current.find(v => v.id === vehicleId);
+    if (targetVehicleBefore?.attachments) {
+      targetVehicleBefore.attachments
+        .filter(a => a.category === docType)
+        .forEach(a => {
+          addDeletedAttachmentId(a.id);
+          addPendingDelete({ type: 'attachment', vehicleId, attachmentId: a.id });
+          removedAttIds.push(a.id);
+        });
+    }
 
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const updatedDocs = {
-          ...v.documents,
-          [docType]: null,
-        };
-        // Also remove any attachments matching this docType
-        const updatedAttachments = (v.attachments || []).filter(a => a.category !== docType);
-        // Exclude this docType from vehicle so the row is completely removed from the fleet
-        const existingExcluded = v.excludedDocuments || [];
-        const updatedExcluded = Array.from(new Set([...existingExcluded, docType]));
+    let targetVehicleAfter: Vehicle | undefined;
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const updatedDocs = {
+        ...v.documents,
+        [docType]: null,
+      };
+      const updatedAttachments = (v.attachments || []).filter(a => a.category !== docType);
+      const existingExcluded = v.excludedDocuments || [];
+      const updatedExcluded = Array.from(new Set([...existingExcluded, docType]));
 
-        return {
-          ...v,
-          documents: updatedDocs,
-          attachments: updatedAttachments,
-          excludedDocuments: updatedExcluded,
-          updatedAt: nowIso,
-        };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+      const nextVeh = {
+        ...v,
+        documents: updatedDocs,
+        attachments: updatedAttachments,
+        excludedDocuments: updatedExcluded,
+        updatedAt: nowIso,
+      };
+      targetVehicleAfter = nextVeh;
+      return nextVeh;
     });
 
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
     if (!SupabaseService.isRestricted()) {
-      SupabaseService.deleteVehicleDocument(vehicleId, docType)
+      SupabaseService.deleteVehicleDocument(vehicleId, docType, targetVehicleAfter, removedAttIds)
         .then(ok => {
-          if (ok) clearPendingDelete({ type: 'document', vehicleId, docType });
+          if (ok) {
+            clearPendingDelete({ type: 'document', vehicleId, docType });
+            removedAttIds.forEach(attId => clearPendingDelete({ type: 'attachment', attachmentId: attId }));
+            clearPendingUpsert('vehicles', vehicleId);
+          }
         })
         .catch(err => {
           console.debug('Aviso ao remover documento do Supabase:', err?.message);
         });
-      removedAttIds.forEach(attId => {
-        SupabaseService.deleteVehicleAttachment(vehicleId, attId)
-          .then(ok => {
-            if (ok) clearPendingDelete({ type: 'attachment', attachmentId: attId });
-          })
-          .catch(() => {});
-      });
     }
   };
 
@@ -3009,23 +3174,38 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nowIso = new Date().toISOString();
     clearPendingDelete({ type: 'document', vehicleId, docType });
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const updatedExcluded = (v.excludedDocuments || []).filter(d => d !== docType);
-        return {
-          ...v,
-          excludedDocuments: updatedExcluded,
-          updatedAt: nowIso,
-        };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+    let targetVehicle: Vehicle | undefined;
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const updatedExcluded = (v.excludedDocuments || []).filter(d => d !== docType);
+      const nextVeh = {
+        ...v,
+        excludedDocuments: updatedExcluded,
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
     if (!SupabaseService.isRestricted()) {
-      SupabaseService.clearDeleteTombstone('vehicle_document', `${vehicleId}:${docType}`).catch(() => {});
+      Promise.all([
+        SupabaseService.clearDeleteTombstone('vehicle_document', `${vehicleId}:${docType}`),
+        targetVehicle
+          ? SupabaseService.upsertVehicle(targetVehicle, { syncSubtables: false })
+          : Promise.resolve(false),
+      ])
+        .then(([, ok]) => {
+          if (ok) {
+            clearPendingUpsert('vehicles', vehicleId);
+            addCloudKnownId('vehicles', vehicleId);
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -3033,7 +3213,7 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!nextCalibrationDate) return 'valid';
     const diffDays = getDaysDifference(nextCalibrationDate);
     if (diffDays < 0) return 'expired';
-    if (diffDays <= settings.daysThreshold) return 'expiring';
+    if (diffDays <= settingsRef.current.daysThreshold) return 'expiring';
     return 'valid';
   };
 
@@ -3044,52 +3224,66 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const nowIso = new Date().toISOString();
     let createdEquipment: VehicleEquipment | null = null;
+    let targetVehicle: Vehicle | undefined;
+    let bannerAlert: ActiveAlertBanner | null = null;
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const effectiveDate = equipment.nextCalibrationDate || equipment.calibrationDate;
-        const status = calculateEquipmentStatus(effectiveDate);
-        const file = equipment.dataUrl || equipment.fileUrl;
-        const newEq: VehicleEquipment = {
-          ...equipment,
-          id: `eq-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-          status: equipment.status || status,
-          fileUrl: file,
-          dataUrl: file,
-          uploadedAt: file ? (equipment.uploadedAt || new Date().toLocaleDateString('pt-BR')) : undefined,
-          uploadedBy: equipment.uploadedBy || (currentUser ? `${currentUser.name} (${currentUser.role})` : 'Administrador'),
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const effectiveDate = equipment.nextCalibrationDate || equipment.calibrationDate;
+      const status = calculateEquipmentStatus(effectiveDate);
+      const file = equipment.dataUrl || equipment.fileUrl;
+      const newEq: VehicleEquipment = {
+        ...equipment,
+        id: `eq-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        status: equipment.status || status,
+        fileUrl: file,
+        dataUrl: file,
+        uploadedAt: file ? (equipment.uploadedAt || new Date().toLocaleDateString('pt-BR')) : undefined,
+        uploadedBy: equipment.uploadedBy || (currentUser ? `${currentUser.name} (${currentUser.role})` : 'Administrador'),
+      };
+      createdEquipment = newEq;
+
+      if (status === 'expired' || status === 'expiring') {
+        const diffDays = Math.abs(getDaysDifference(effectiveDate));
+        bannerAlert = {
+          id: `alert-eq-${Date.now()}`,
+          type: 'doc_warning',
+          title: status === 'expired' ? `🚨 Calibração Vencida!` : `⚠️ Calibração Vencendo em ${diffDays}d!`,
+          message: `Equipamento "${equipment.description}" (${equipment.tag || 'S/TAG'}) na Frota ${v.fleetNumber} está ${status === 'expired' ? 'com calibração vencida' : `vencendo em ${diffDays} dia(s)`}. Alerta registrado no sistema.`,
+          code: equipment.tag || 'EQUIPAMENTO',
+          vehicleFleet: v.fleetNumber,
         };
-        createdEquipment = newEq;
+      }
 
-        if (status === 'expired' || status === 'expiring') {
-          const diffDays = Math.abs(getDaysDifference(effectiveDate));
-          setActiveBanner({
-            id: `alert-eq-${Date.now()}`,
-            type: 'doc_warning',
-            title: status === 'expired' ? `🚨 Calibração Vencida!` : `⚠️ Calibração Vencendo em ${diffDays}d!`,
-            message: `Equipamento "${equipment.description}" (${equipment.tag || 'S/TAG'}) na Frota ${v.fleetNumber} está ${status === 'expired' ? 'com calibração vencida' : `vencendo em ${diffDays} dia(s)`}. Alerta registrado no sistema.`,
-            code: equipment.tag || 'EQUIPAMENTO',
-            vehicleFleet: v.fleetNumber,
-          });
-        }
-
-        const existing = v.equipments || [];
-        return {
-          ...v,
-          equipments: [newEq, ...existing],
-          updatedAt: nowIso,
-        };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+      const existing = v.equipments || [];
+      const nextVeh = {
+        ...v,
+        equipments: [newEq, ...existing],
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
-    if (createdEquipment && !SupabaseService.isRestricted()) {
-      SupabaseService.saveVehicleEquipment(vehicleId, createdEquipment).catch(err => {
-        console.debug('Aviso ao salvar equipamento no Supabase:', err?.message);
-      });
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+    if (bannerAlert) {
+      setActiveBanner(bannerAlert);
+    }
+
+    markPendingUpsert('vehicles', vehicleId);
+    if (createdEquipment && targetVehicle && !SupabaseService.isRestricted()) {
+      SupabaseService.saveVehicleEquipment(vehicleId, createdEquipment, targetVehicle)
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('vehicles', vehicleId);
+            addCloudKnownId('vehicles', vehicleId);
+          }
+        })
+        .catch(err => {
+          console.debug('Aviso ao salvar equipamento no Supabase:', err?.message);
+        });
     }
   };
 
@@ -3100,41 +3294,51 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     const nowIso = new Date().toISOString();
     let updatedEquipment: VehicleEquipment | null = null;
+    let targetVehicle: Vehicle | undefined;
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        const existing = v.equipments || [];
-        const updatedEquipments = existing.map(eq => {
-          if (eq.id !== equipmentId) return eq;
-          const merged = { ...eq, ...updates };
-          const file = updates.dataUrl || updates.fileUrl || eq.dataUrl || eq.fileUrl;
-          if (file) {
-            merged.fileUrl = file;
-            merged.dataUrl = file;
-          }
-          const effectiveDate = updates.nextCalibrationDate || merged.nextCalibrationDate || updates.calibrationDate || merged.calibrationDate;
-          if (effectiveDate) {
-            merged.status = calculateEquipmentStatus(effectiveDate);
-          }
-          updatedEquipment = merged;
-          return merged;
-        });
-        return {
-          ...v,
-          equipments: updatedEquipments,
-          updatedAt: nowIso,
-        };
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const existing = v.equipments || [];
+      const updatedEquipments = existing.map(eq => {
+        if (eq.id !== equipmentId) return eq;
+        const merged = { ...eq, ...updates };
+        const file = updates.dataUrl || updates.fileUrl || eq.dataUrl || eq.fileUrl;
+        if (file) {
+          merged.fileUrl = file;
+          merged.dataUrl = file;
+        }
+        const effectiveDate = updates.nextCalibrationDate || merged.nextCalibrationDate || updates.calibrationDate || merged.calibrationDate;
+        if (effectiveDate) {
+          merged.status = calculateEquipmentStatus(effectiveDate);
+        }
+        updatedEquipment = merged;
+        return merged;
       });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+      const nextVeh = {
+        ...v,
+        equipments: updatedEquipments,
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
-    if (updatedEquipment && !SupabaseService.isRestricted()) {
-      SupabaseService.saveVehicleEquipment(vehicleId, updatedEquipment).catch(err => {
-        console.debug('Aviso ao atualizar equipamento no Supabase:', err?.message);
-      });
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
+    if (updatedEquipment && targetVehicle && !SupabaseService.isRestricted()) {
+      SupabaseService.saveVehicleEquipment(vehicleId, updatedEquipment, targetVehicle)
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('vehicles', vehicleId);
+            addCloudKnownId('vehicles', vehicleId);
+          }
+        })
+        .catch(err => {
+          console.debug('Aviso ao atualizar equipamento no Supabase:', err?.message);
+        });
     }
   };
 
@@ -3145,11 +3349,9 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const nowIso = new Date().toISOString();
-    // Persist deleted equipment ID so cached equipment NEVER returns on refresh or other devices
     addDeletedEquipmentId(equipmentId);
     addPendingDelete({ type: 'equipment', vehicleId, equipmentId });
 
-    // Immediately clean up equipment from dedicated localStorage backup
     try {
       const eqBackupStr = localStorage.getItem('gestao_frotas_equipments_backup');
       if (eqBackupStr) {
@@ -3161,24 +3363,30 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     } catch {}
 
-    setVehicles(prev => {
-      const updated = prev.map(v => {
-        if (v.id !== vehicleId) return v;
-        return {
-          ...v,
-          equipments: (v.equipments || []).filter(e => e.id !== equipmentId),
-          updatedAt: nowIso,
-        };
-      });
-      persistVehicles(updated);
-      syncVehicleToSupabase(vehicleId, updated);
-      return updated;
+    let targetVehicle: Vehicle | undefined;
+    const updatedVehicles = vehiclesRef.current.map(v => {
+      if (v.id !== vehicleId) return v;
+      const nextVeh = {
+        ...v,
+        equipments: (v.equipments || []).filter(e => e.id !== equipmentId),
+        updatedAt: nowIso,
+      };
+      targetVehicle = nextVeh;
+      return nextVeh;
     });
 
+    vehiclesRef.current = updatedVehicles;
+    persistVehicles(updatedVehicles);
+    setVehicles(updatedVehicles);
+
+    markPendingUpsert('vehicles', vehicleId);
     if (!SupabaseService.isRestricted()) {
-      SupabaseService.deleteVehicleEquipment(vehicleId, equipmentId)
+      SupabaseService.deleteVehicleEquipment(vehicleId, equipmentId, targetVehicle)
         .then(ok => {
-          if (ok) clearPendingDelete({ type: 'equipment', equipmentId });
+          if (ok) {
+            clearPendingDelete({ type: 'equipment', equipmentId });
+            clearPendingUpsert('vehicles', vehicleId);
+          }
         })
         .catch(err => {
           console.debug('Aviso ao remover equipamento do Supabase:', err?.message);
@@ -3243,10 +3451,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (currentUser && currentUser.role !== 'Administrador') {
       throw new Error('Apenas o Administrador tem permissão para abrir novas Ordens de Serviço.');
     }
-    const vehicle = vehicles.find(v => v.id === data.vehicleId);
+    const vehicle = vehiclesRef.current.find(v => v.id === data.vehicleId);
     if (!vehicle) throw new Error('Veículo não encontrado');
 
-    const existingNumbers = serviceOrders
+    const existingNumbers = serviceOrdersRef.current
       .map(os => {
         const match = os.code.match(/\d+/);
         return match ? parseInt(match[0], 10) : 0;
@@ -3257,14 +3465,13 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const formattedCode = `OS-${String(nextNumber).padStart(5, '0')}`;
 
     // Compute automatic routing based on category
-    const autoRouting = getAutoDirectedUsers(data.category, users);
+    const autoRouting = getAutoDirectedUsers(data.category, usersRef.current);
 
     let assignedUser: User | undefined;
     if (data.assignedToUserId) {
-      assignedUser = users.find(u => u.id === data.assignedToUserId);
-    } 
-    
-    // Auto-direct to the user registered for this category if not explicitly chosen
+      assignedUser = usersRef.current.find(u => u.id === data.assignedToUserId);
+    }
+
     if (!assignedUser) {
       assignedUser = autoRouting.primaryAssignee;
     }
@@ -3301,9 +3508,11 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     markPendingUpsert('serviceOrders', newOS.id);
-    setServiceOrders(prev => [newOS, ...prev]);
+    const nextOrders = [newOS, ...serviceOrdersRef.current];
+    serviceOrdersRef.current = nextOrders;
+    persistServiceOrders(nextOrders);
+    setServiceOrders(nextOrders);
 
-    // Format human-readable directed summary
     const respNames = autoRouting.responsibleUsers.length > 0 
       ? autoRouting.responsibleUsers.map(u => `${u.name} (${u.role})`).join(', ')
       : `${autoRouting.responsibleRoleLabel}`;
@@ -3311,7 +3520,6 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const leadRoles = Array.from(new Set(autoRouting.leadershipUsers.map(u => u.role))).join(', ');
     const directedSummary = `Direcionada automaticamente para a função responsável (${respNames}) e para as lideranças (${leadRoles || 'Gerente, Encarregado, Monitor, Administrador'}).`;
 
-    // Create system notification for OS opening
     const hasPhotos = (data.images && data.images.length > 0);
     const newNotif: SystemNotification = {
       id: `notif-${Date.now()}`,
@@ -3327,9 +3535,10 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     markPendingUpsert('notifications', newNotif.id);
-    setNotifications(prev => [newNotif, ...prev]);
+    const nextNotifs = [newNotif, ...notificationsRef.current];
+    notificationsRef.current = nextNotifs;
+    setNotifications(nextNotifs);
 
-    // Trigger visual pop-up alert banner
     setActiveBanner({
       id: `alert-${Date.now()}`,
       type: 'os_opened',
@@ -3380,97 +3589,91 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       closedByRole?: string;
     }
   ) => {
-    // Only Administrador can edit or update service orders
     if (currentUser && currentUser.role !== 'Administrador') {
       throw new Error('Apenas o Administrador tem permissão para editar ordens de serviço.');
     }
 
-    // If the service order is already closed, strictly disallow any modification (read-only)
-    const targetOS = serviceOrders.find(os => os.id === id);
+    const targetOS = serviceOrdersRef.current.find(os => os.id === id);
     if (targetOS && targetOS.status === 'Encerrada') {
       throw new Error('Esta ordem de serviço já foi encerrada e está bloqueada para qualquer atualização de informações (apenas visualização permitida).');
     }
 
     const nowIso = new Date().toISOString();
-    markPendingUpsert('serviceOrders', id);
+    const todayStr = new Date().toLocaleDateString('pt-BR');
+    const isResolved = status === 'Resolvida' || status === 'Encerrada';
 
-    setServiceOrders(prev => {
-      const todayStr = new Date().toLocaleDateString('pt-BR');
-      const isResolved = status === 'Resolvida' || status === 'Encerrada';
+    const updatedList = serviceOrdersRef.current.map(os => {
+      if (os.id !== id) return os;
 
-      const updatedList = prev.map(os => {
-        if (os.id !== id) return os;
+      let executedByUserId = os.executedByUserId;
+      let executedByName = audit?.executedByName || os.executedByName;
+      let executedByRole = audit?.executedByRole || os.executedByRole;
+      let executedAt = os.executedAt;
 
-        // Executor de fato: preenchido quando status vai para Resolvida (ou quando diretamente Encerrada)
-        let executedByUserId = os.executedByUserId;
-        let executedByName = audit?.executedByName || os.executedByName;
-        let executedByRole = audit?.executedByRole || os.executedByRole;
-        let executedAt = os.executedAt;
-
-        if (status === 'Resolvida') {
-          executedByUserId = currentUser?.id || os.assignedToUserId;
-          executedByName = audit?.executedByName || currentUser?.name || os.assignedToName;
-          executedByRole = audit?.executedByRole || currentUser?.role || os.assignedRole;
-          executedAt = todayStr;
-        } else if (status === 'Encerrada' && !executedByName) {
-          executedByUserId = os.assignedToUserId || currentUser?.id;
-          executedByName = audit?.executedByName || os.assignedToName || currentUser?.name;
-          executedByRole = audit?.executedByRole || os.assignedRole || currentUser?.role;
-          executedAt = os.executedAt || todayStr;
-        }
-
-        // Encerrou a ordem após constatar: preenchido quando status vai para Encerrada
-        let closedByUserId = os.closedByUserId;
-        let closedByName = audit?.closedByName || os.closedByName;
-        let closedByRole = audit?.closedByRole || os.closedByRole;
-        let closedAt = os.closedAt;
-
-        if (status === 'Encerrada') {
-          closedByUserId = currentUser?.id;
-          closedByName = audit?.closedByName || currentUser?.name;
-          closedByRole = audit?.closedByRole || currentUser?.role;
-          closedAt = todayStr;
-        }
-
-        const mergedImages = additionalImages && additionalImages.length > 0
-          ? [...(os.images || []), ...additionalImages]
-          : os.images;
-
-        return {
-          ...os,
-          status,
-          resolutionNotes: notes !== undefined ? notes : os.resolutionNotes,
-          resolvedAt: isResolved ? (os.resolvedAt || todayStr) : undefined,
-          executedByUserId,
-          executedByName,
-          executedByRole,
-          executedAt,
-          closedByUserId,
-          closedByName,
-          closedByRole,
-          closedAt,
-          images: mergedImages,
-          updatedAt: nowIso,
-        };
-      });
-
-      // Sincronizar imediatamente com o Supabase sem closure desatualizada
-      const target = updatedList.find(o => o.id === id);
-      if (target && !SupabaseService.isRestricted()) {
-        SupabaseService.upsertServiceOrder(target)
-          .then(ok => {
-            if (ok) {
-              clearPendingUpsert('serviceOrders', id);
-              addCloudKnownId('serviceOrders', id);
-            }
-          })
-          .catch(err => {
-            console.debug('Supabase update status notice:', err?.message);
-          });
+      if (status === 'Resolvida') {
+        executedByUserId = currentUser?.id || os.assignedToUserId;
+        executedByName = audit?.executedByName || currentUser?.name || os.assignedToName;
+        executedByRole = audit?.executedByRole || currentUser?.role || os.assignedRole;
+        executedAt = todayStr;
+      } else if (status === 'Encerrada' && !executedByName) {
+        executedByUserId = os.assignedToUserId || currentUser?.id;
+        executedByName = audit?.executedByName || os.assignedToName || currentUser?.name;
+        executedByRole = audit?.executedByRole || os.assignedRole || currentUser?.role;
+        executedAt = os.executedAt || todayStr;
       }
 
-      return updatedList;
+      let closedByUserId = os.closedByUserId;
+      let closedByName = audit?.closedByName || os.closedByName;
+      let closedByRole = audit?.closedByRole || os.closedByRole;
+      let closedAt = os.closedAt;
+
+      if (status === 'Encerrada') {
+        closedByUserId = currentUser?.id;
+        closedByName = audit?.closedByName || currentUser?.name;
+        closedByRole = audit?.closedByRole || currentUser?.role;
+        closedAt = todayStr;
+      }
+
+      const mergedImages = additionalImages && additionalImages.length > 0
+        ? [...(os.images || []), ...additionalImages]
+        : os.images;
+
+      return {
+        ...os,
+        status,
+        resolutionNotes: notes !== undefined ? notes : os.resolutionNotes,
+        resolvedAt: isResolved ? (os.resolvedAt || todayStr) : undefined,
+        executedByUserId,
+        executedByName,
+        executedByRole,
+        executedAt,
+        closedByUserId,
+        closedByName,
+        closedByRole,
+        closedAt,
+        images: mergedImages,
+        updatedAt: nowIso,
+      };
     });
+
+    const target = updatedList.find(o => o.id === id);
+    serviceOrdersRef.current = updatedList;
+    persistServiceOrders(updatedList);
+    setServiceOrders(updatedList);
+
+    markPendingUpsert('serviceOrders', id);
+    if (target && !SupabaseService.isRestricted()) {
+      SupabaseService.upsertServiceOrder(target)
+        .then(ok => {
+          if (ok) {
+            clearPendingUpsert('serviceOrders', id);
+            addCloudKnownId('serviceOrders', id);
+          }
+        })
+        .catch(err => {
+          console.debug('Supabase update status notice:', err?.message);
+        });
+    }
   };
 
   const deleteServiceOrder = (id: string) => {
@@ -3481,7 +3684,11 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     removeCloudKnownId('serviceOrders', id);
     addPendingDelete({ type: 'serviceOrder', id });
 
-    setServiceOrders(prev => prev.filter(os => os.id !== id));
+    const nextOrders = serviceOrdersRef.current.filter(os => os.id !== id);
+    serviceOrdersRef.current = nextOrders;
+    persistServiceOrders(nextOrders);
+    setServiceOrders(nextOrders);
+
     if (!SupabaseService.isRestricted()) {
       SupabaseService.deleteServiceOrder(id)
         .then(ok => {
@@ -3494,23 +3701,19 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const markNotificationAsRead = (id: string) => {
-    let targetNotif: SystemNotification | null = null;
-    setNotifications(prev => {
-      const next = prev.map(n => {
-        if (n.id !== id) return n;
-        targetNotif = { ...n, read: true };
-        return targetNotif;
-      });
-      return next;
-    });
-    if (targetNotif && !SupabaseService.isRestricted()) {
-      const nToSync = targetNotif as SystemNotification;
-      markPendingUpsert('notifications', nToSync.id);
-      SupabaseService.upsertNotification(nToSync)
+    const existing = notificationsRef.current.find(n => n.id === id);
+    const targetNotif: SystemNotification | null = existing ? { ...existing, read: true } : null;
+    const nextNotifs = notificationsRef.current.map(n => n.id === id ? { ...n, read: true } : n);
+    notificationsRef.current = nextNotifs;
+    setNotifications(nextNotifs);
+
+    if (targetNotif && !targetNotif.id.startsWith('notif-auto-') && !SupabaseService.isRestricted()) {
+      markPendingUpsert('notifications', targetNotif.id);
+      SupabaseService.upsertNotification(targetNotif)
         .then(ok => {
           if (ok) {
-            clearPendingUpsert('notifications', nToSync.id);
-            addCloudKnownId('notifications', nToSync.id);
+            clearPendingUpsert('notifications', targetNotif.id);
+            addCloudKnownId('notifications', targetNotif.id);
           }
         })
         .catch(() => {});
@@ -3518,13 +3721,11 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const markAllNotificationsAsRead = () => {
-    const toSync: SystemNotification[] = [];
-    setNotifications(prev => prev.map(n => {
-      const updated = { ...n, read: true };
-      toSync.push(updated);
-      return updated;
-    }));
-    const cloudEligible = toSync.filter(n => !n.id.startsWith('notif-auto-'));
+    const nextNotifs = notificationsRef.current.map(n => ({ ...n, read: true }));
+    notificationsRef.current = nextNotifs;
+    setNotifications(nextNotifs);
+
+    const cloudEligible = nextNotifs.filter(n => !n.id.startsWith('notif-auto-'));
     if (cloudEligible.length > 0 && !SupabaseService.isRestricted()) {
       cloudEligible.forEach(n => markPendingUpsert('notifications', n.id));
       SupabaseService.upsertNotifications(cloudEligible)
@@ -3544,7 +3745,11 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     addDeletedNotificationId(id);
     removeCloudKnownId('notifications', id);
     addPendingDelete({ type: 'notification', id });
-    setNotifications(prev => prev.filter(n => n.id !== id));
+
+    const nextNotifs = notificationsRef.current.filter(n => n.id !== id);
+    notificationsRef.current = nextNotifs;
+    setNotifications(nextNotifs);
+
     if (!SupabaseService.isRestricted()) {
       SupabaseService.deleteNotification(id)
         .then(ok => {
@@ -3560,18 +3765,18 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
     const nowIso = new Date().toISOString();
+    const updated = { ...settingsRef.current, ...newSettings, updatedAt: nowIso };
+    settingsRef.current = updated;
+    setSettings(updated);
+
     markPendingSettings(true);
-    setSettings(prev => {
-      const updated = { ...prev, ...newSettings, updatedAt: nowIso };
-      if (!SupabaseService.isRestricted()) {
-        SupabaseService.upsertSettings(updated)
-          .then(ok => {
-            if (ok) markPendingSettings(false);
-          })
-          .catch(() => {});
-      }
-      return updated;
-    });
+    if (!SupabaseService.isRestricted()) {
+      SupabaseService.upsertSettings(updated)
+        .then(ok => {
+          if (ok) markPendingSettings(false);
+        })
+        .catch(() => {});
+    }
   };
 
   const dismissBanner = () => {

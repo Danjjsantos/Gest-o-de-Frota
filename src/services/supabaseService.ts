@@ -89,6 +89,7 @@ export function isQuotaOrRestrictionError(err: any): boolean {
   );
 }
 
+const RESTRICTION_STORAGE_KEY = 'supabase_project_restricted';
 let projectRestrictedReason: string | null = null;
 let lastRestrictionCheck = 0;
 
@@ -96,27 +97,43 @@ export function setProjectRestricted(reason: string) {
   projectRestrictedReason = reason;
   lastRestrictionCheck = Date.now();
   try {
-    sessionStorage.setItem('supabase_project_restricted', reason);
+    sessionStorage.setItem(
+      RESTRICTION_STORAGE_KEY,
+      JSON.stringify({ reason, at: lastRestrictionCheck })
+    );
   } catch {}
 }
 
 export function isProjectRestricted(): boolean {
+  if (!projectRestrictedReason) {
+    try {
+      const saved = sessionStorage.getItem(RESTRICTION_STORAGE_KEY);
+      if (saved) {
+        if (saved.startsWith('{')) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.reason && typeof parsed?.at === 'number') {
+            projectRestrictedReason = parsed.reason;
+            lastRestrictionCheck = parsed.at;
+          }
+        } else {
+          // Legacy plain-string format without timestamp: re-evaluate immediately
+          sessionStorage.removeItem(RESTRICTION_STORAGE_KEY);
+          return false;
+        }
+      }
+    } catch {}
+  }
+
   if (projectRestrictedReason) {
     // Reavalia após 5 minutos caso o proprietário tenha feito upgrade ou renovado a cota
     if (Date.now() - lastRestrictionCheck > 5 * 60 * 1000) {
       projectRestrictedReason = null;
-      try { sessionStorage.removeItem('supabase_project_restricted'); } catch {}
+      lastRestrictionCheck = 0;
+      try { sessionStorage.removeItem(RESTRICTION_STORAGE_KEY); } catch {}
       return false;
     }
     return true;
   }
-  try {
-    const saved = sessionStorage.getItem('supabase_project_restricted');
-    if (saved) {
-      projectRestrictedReason = saved;
-      return true;
-    }
-  } catch {}
   return false;
 }
 
@@ -1066,11 +1083,13 @@ export class SupabaseService {
   ): Vehicle {
     const v = toFrontendVehicle(row);
 
-    // Mesclar documentos da tabela vehicle_documents
+    const excludedSet = new Set<string>(v.excludedDocuments || []);
+
+    // Mesclar documentos da tabela vehicle_documents respeitando documentos excluídos
+    const docsObj: any = { ...(v.documents || {}) };
     if (vehDocs.length > 0) {
-      const docsObj: any = { ...(v.documents || {}) };
       vehDocs.forEach((d: any) => {
-        if (d.doc_type) {
+        if (d.doc_type && !excludedSet.has(d.doc_type)) {
           const existing = docsObj[d.doc_type] || {};
           docsObj[d.doc_type] = {
             ...existing,
@@ -1088,8 +1107,11 @@ export class SupabaseService {
           };
         }
       });
-      v.documents = docsObj;
     }
+    excludedSet.forEach(exType => {
+      docsObj[exType] = null;
+    });
+    v.documents = docsObj;
 
     // Mesclar anexos da tabela vehicle_attachments
     if (vehAtts.length > 0) {
@@ -1748,7 +1770,15 @@ export class SupabaseService {
         }
 
         if (subTasks.length > 0) {
-          await Promise.allSettled(subTasks);
+          const results = await Promise.allSettled(subTasks);
+          for (const res of results) {
+            if (res.status === 'rejected') return false;
+            const err = res.value?.error;
+            if (err && err.code !== 'PGRST205') {
+              if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+              return false;
+            }
+          }
         }
       }
 
@@ -1760,28 +1790,58 @@ export class SupabaseService {
   }
 
   /**
-   * Salvar anexo diretamente no Supabase na tabela vehicle_attachments e atualizar a frota em paralelo
+   * Atualiza o registro pai na tabela vehicles com snapshot completo (sem sobrescrever subtabelas)
+   * ou via fallback quando não houver snapshot completo.
    */
-  static async saveVehicleAttachment(vehicleId: string, att: any): Promise<boolean> {
+  private static async syncParentVehicleRow(
+    client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    vehicleSnapshot: Vehicle
+  ): Promise<boolean> {
+    const row = toDatabaseVehicle(vehicleSnapshot);
+    const { error } = await client.from('vehicles').upsert(row, { onConflict: 'id' });
+    if (error) {
+      if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Salvar anexo diretamente no Supabase na tabela vehicle_attachments e atualizar o veículo pai após confirmação
+   */
+  static async saveVehicleAttachment(
+    vehicleId: string,
+    att: any,
+    vehicleSnapshot?: Vehicle
+  ): Promise<boolean> {
     if (isProjectRestricted()) return false;
     const client = getSupabaseClient();
     if (!client) return false;
     try {
       const attRow = toDatabaseVehicleAttachment(vehicleId, att);
-      const [attResult, vehResult] = await Promise.all([
-        client.from('vehicle_attachments').upsert(attRow, { onConflict: 'id' }),
-        client.from('vehicles').select('attachments').eq('id', vehicleId).maybeSingle(),
-      ]);
-
-      if (attResult.error && isQuotaOrRestrictionError(attResult.error)) {
-        setProjectRestricted(attResult.error.message);
+      const { error: attError } = await client.from('vehicle_attachments').upsert(attRow, { onConflict: 'id' });
+      if (attError && attError.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(attError)) setProjectRestricted(attError.message);
+        return false;
       }
 
-      if (vehResult.data) {
-        const existing: any[] = Array.isArray(vehResult.data.attachments) ? vehResult.data.attachments : [];
+      if (vehicleSnapshot) {
+        return await SupabaseService.syncParentVehicleRow(client, vehicleSnapshot);
+      }
+
+      const { data } = await client.from('vehicles').select('attachments').eq('id', vehicleId).maybeSingle();
+      if (data) {
+        const existing: any[] = Array.isArray(data.attachments) ? data.attachments : [];
         const filtered = existing.filter((a: any) => a.id !== att.id);
         const updated = [sanitizeAttachmentForJson(att), ...filtered.map(sanitizeAttachmentForJson)];
-        await client.from('vehicles').update({ attachments: updated, updated_at: new Date().toISOString() }).eq('id', vehicleId);
+        const { error: updErr } = await client
+          .from('vehicles')
+          .update({ attachments: updated, updated_at: new Date().toISOString() })
+          .eq('id', vehicleId);
+        if (updErr) {
+          if (isQuotaOrRestrictionError(updErr)) setProjectRestricted(updErr.message);
+          return false;
+        }
       }
       return true;
     } catch (err: any) {
@@ -1791,23 +1851,43 @@ export class SupabaseService {
   }
 
   /**
-   * Excluir anexo de veículo no Supabase + tombstone em paralelo
+   * Excluir anexo de veículo no Supabase + tombstone + atualizar veículo pai após exclusão
    */
-  static async deleteVehicleAttachment(vehicleId: string, attachmentId: string): Promise<boolean> {
+  static async deleteVehicleAttachment(
+    vehicleId: string,
+    attachmentId: string,
+    vehicleSnapshot?: Vehicle
+  ): Promise<boolean> {
     if (isProjectRestricted()) return false;
     const client = getSupabaseClient();
     if (!client) return false;
     try {
-      const [, vehResult] = await Promise.all([
+      const [delRes] = await Promise.all([
         client.from('vehicle_attachments').delete().eq('id', attachmentId),
-        client.from('vehicles').select('attachments').eq('id', vehicleId).maybeSingle(),
         SupabaseService.recordDeleteTombstone('vehicle_attachment', attachmentId, { vehicleId }),
       ]);
 
-      if (vehResult.data) {
-        const existing: any[] = Array.isArray(vehResult.data.attachments) ? vehResult.data.attachments : [];
+      if (delRes.error && delRes.error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(delRes.error)) setProjectRestricted(delRes.error.message);
+        return false;
+      }
+
+      if (vehicleSnapshot) {
+        return await SupabaseService.syncParentVehicleRow(client, vehicleSnapshot);
+      }
+
+      const { data } = await client.from('vehicles').select('attachments').eq('id', vehicleId).maybeSingle();
+      if (data) {
+        const existing: any[] = Array.isArray(data.attachments) ? data.attachments : [];
         const updated = existing.filter((a: any) => a.id !== attachmentId);
-        await client.from('vehicles').update({ attachments: updated, updated_at: new Date().toISOString() }).eq('id', vehicleId);
+        const { error: updErr } = await client
+          .from('vehicles')
+          .update({ attachments: updated, updated_at: new Date().toISOString() })
+          .eq('id', vehicleId);
+        if (updErr) {
+          if (isQuotaOrRestrictionError(updErr)) setProjectRestricted(updErr.message);
+          return false;
+        }
       }
       return true;
     } catch (err: any) {
@@ -1817,41 +1897,44 @@ export class SupabaseService {
   }
 
   /**
-   * Salvar equipamento diretamente no Supabase na tabela vehicle_equipments
+   * Salvar equipamento diretamente no Supabase na tabela vehicle_equipments e atualizar o veículo pai
    */
-  static async saveVehicleEquipment(vehicleId: string, eq: VehicleEquipment): Promise<boolean> {
+  static async saveVehicleEquipment(
+    vehicleId: string,
+    eq: VehicleEquipment,
+    vehicleSnapshot?: Vehicle
+  ): Promise<boolean> {
     if (isProjectRestricted()) return false;
     const client = getSupabaseClient();
     if (!client) return false;
     try {
       const eqRow = toDatabaseVehicleEquipment(vehicleId, eq);
       const { error } = await client.from('vehicle_equipments').upsert(eqRow, { onConflict: 'id' });
-      if (error && isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-      return !error;
-    } catch (err: any) {
-      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
-      return false;
-    }
-  }
+      if (error && error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
+        return false;
+      }
 
-  /**
-   * Excluir equipamento de veículo no Supabase + tombstone em paralelo
-   */
-  static async deleteVehicleEquipment(vehicleId: string, equipmentId: string): Promise<boolean> {
-    if (isProjectRestricted()) return false;
-    const client = getSupabaseClient();
-    if (!client) return false;
-    try {
-      const [, vehResult] = await Promise.all([
-        client.from('vehicle_equipments').delete().eq('id', equipmentId),
-        client.from('vehicles').select('equipments').eq('id', vehicleId).maybeSingle(),
-        SupabaseService.recordDeleteTombstone('vehicle_equipment', equipmentId, { vehicleId }),
-      ]);
+      if (vehicleSnapshot) {
+        return await SupabaseService.syncParentVehicleRow(client, vehicleSnapshot);
+      }
 
-      if (vehResult.data) {
-        const existing: any[] = Array.isArray(vehResult.data.equipments) ? vehResult.data.equipments : [];
-        const updated = existing.filter((e: any) => e.id !== equipmentId);
-        await client.from('vehicles').update({ equipments: updated, updated_at: new Date().toISOString() }).eq('id', vehicleId);
+      const { data } = await client.from('vehicles').select('equipments').eq('id', vehicleId).maybeSingle();
+      if (data) {
+        const existing: any[] = Array.isArray(data.equipments) ? data.equipments : [];
+        const exists = existing.some((e: any) => e.id === eq.id);
+        const sanitizedEq = sanitizeEquipmentForJson(eq);
+        const updated = exists
+          ? existing.map((e: any) => (e.id === eq.id ? sanitizedEq : sanitizeEquipmentForJson(e)))
+          : [sanitizedEq, ...existing.map(sanitizeEquipmentForJson)];
+        const { error: updErr } = await client
+          .from('vehicles')
+          .update({ equipments: updated, updated_at: new Date().toISOString() })
+          .eq('id', vehicleId);
+        if (updErr) {
+          if (isQuotaOrRestrictionError(updErr)) setProjectRestricted(updErr.message);
+          return false;
+        }
       }
       return true;
     } catch (err: any) {
@@ -1861,22 +1944,82 @@ export class SupabaseService {
   }
 
   /**
-   * Salvar documento de veículo no Supabase imediatamente (operações paralelas)
+   * Excluir equipamento de veículo no Supabase + tombstone + atualizar veículo pai
    */
-  static async saveVehicleDocument(vehicleId: string, docType: string, doc: any): Promise<boolean> {
+  static async deleteVehicleEquipment(
+    vehicleId: string,
+    equipmentId: string,
+    vehicleSnapshot?: Vehicle
+  ): Promise<boolean> {
+    if (isProjectRestricted()) return false;
+    const client = getSupabaseClient();
+    if (!client) return false;
+    try {
+      const [delRes] = await Promise.all([
+        client.from('vehicle_equipments').delete().eq('id', equipmentId),
+        SupabaseService.recordDeleteTombstone('vehicle_equipment', equipmentId, { vehicleId }),
+      ]);
+
+      if (delRes.error && delRes.error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(delRes.error)) setProjectRestricted(delRes.error.message);
+        return false;
+      }
+
+      if (vehicleSnapshot) {
+        return await SupabaseService.syncParentVehicleRow(client, vehicleSnapshot);
+      }
+
+      const { data } = await client.from('vehicles').select('equipments').eq('id', vehicleId).maybeSingle();
+      if (data) {
+        const existing: any[] = Array.isArray(data.equipments) ? data.equipments : [];
+        const updated = existing.filter((e: any) => e.id !== equipmentId);
+        const { error: updErr } = await client
+          .from('vehicles')
+          .update({ equipments: updated, updated_at: new Date().toISOString() })
+          .eq('id', vehicleId);
+        if (updErr) {
+          if (isQuotaOrRestrictionError(updErr)) setProjectRestricted(updErr.message);
+          return false;
+        }
+      }
+      return true;
+    } catch (err: any) {
+      if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
+      return false;
+    }
+  }
+
+  /**
+   * Salvar documento de veículo no Supabase e atualizar o veículo pai após confirmação
+   */
+  static async saveVehicleDocument(
+    vehicleId: string,
+    docType: string,
+    doc: any,
+    vehicleSnapshot?: Vehicle
+  ): Promise<boolean> {
     if (isProjectRestricted()) return false;
     const client = getSupabaseClient();
     if (!client) return false;
     try {
       const docRow = toDatabaseVehicleDocument(vehicleId, docType, doc);
-      const [, vehResult] = await Promise.all([
-        docRow ? client.from('vehicle_documents').upsert(docRow, { onConflict: 'id' }) : Promise.resolve(null),
-        client.from('vehicles').select('documents').eq('id', vehicleId).maybeSingle(),
+      const [docRes] = await Promise.all([
+        docRow ? client.from('vehicle_documents').upsert(docRow, { onConflict: 'id' }) : Promise.resolve({ error: null }),
         SupabaseService.clearDeleteTombstone('vehicle_document', `${vehicleId}:${docType}`),
       ]);
 
-      if (vehResult.data) {
-        const existingDocs = vehResult.data.documents || {};
+      if (docRes?.error && docRes.error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(docRes.error)) setProjectRestricted(docRes.error.message);
+        return false;
+      }
+
+      if (vehicleSnapshot) {
+        return await SupabaseService.syncParentVehicleRow(client, vehicleSnapshot);
+      }
+
+      const { data } = await client.from('vehicles').select('documents').eq('id', vehicleId).maybeSingle();
+      if (data) {
+        const existingDocs = data.documents || {};
         const excluded = Array.isArray(existingDocs._excludedDocuments)
           ? existingDocs._excludedDocuments.filter((d: string) => d !== docType)
           : undefined;
@@ -1885,7 +2028,14 @@ export class SupabaseService {
           [docType]: sanitizeDocForJson(doc),
         };
         if (excluded) updatedDocs._excludedDocuments = excluded;
-        await client.from('vehicles').update({ documents: updatedDocs, updated_at: new Date().toISOString() }).eq('id', vehicleId);
+        const { error: updErr } = await client
+          .from('vehicles')
+          .update({ documents: updatedDocs, updated_at: new Date().toISOString() })
+          .eq('id', vehicleId);
+        if (updErr) {
+          if (isQuotaOrRestrictionError(updErr)) setProjectRestricted(updErr.message);
+          return false;
+        }
       }
       return true;
     } catch (err: any) {
@@ -1895,32 +2045,75 @@ export class SupabaseService {
   }
 
   /**
-   * Excluir documento de veículo no Supabase + marcar excludedDocuments + tombstone
+   * Excluir documento de veículo no Supabase + anexos da categoria + tombstones + atualizar veículo pai
    */
-  static async deleteVehicleDocument(vehicleId: string, docType: string): Promise<boolean> {
+  static async deleteVehicleDocument(
+    vehicleId: string,
+    docType: string,
+    vehicleSnapshot?: Vehicle,
+    removedAttIds: string[] = []
+  ): Promise<boolean> {
     if (isProjectRestricted()) return false;
     const client = getSupabaseClient();
     if (!client) return false;
     try {
-      const [, vehResult] = await Promise.all([
+      // Descobrir também quaisquer anexos vinculados à categoria no banco remoto para evitar retorno em outros navegadores
+      const existingAttRes = await client
+        .from('vehicle_attachments')
+        .select('id')
+        .eq('vehicle_id', vehicleId)
+        .eq('category', docType);
+
+      const allAttIdsToRemove = Array.from(
+        new Set([
+          ...removedAttIds,
+          ...((existingAttRes.data || []).map((a: any) => a.id).filter(Boolean)),
+        ])
+      );
+
+      const [docDelRes, attDelRes] = await Promise.all([
         client.from('vehicle_documents').delete().eq('vehicle_id', vehicleId).eq('doc_type', docType),
-        client.from('vehicles').select('documents, attachments').eq('id', vehicleId).maybeSingle(),
+        client.from('vehicle_attachments').delete().eq('vehicle_id', vehicleId).eq('category', docType),
         SupabaseService.recordDeleteTombstone('vehicle_document', `${vehicleId}:${docType}`, { vehicleId, docType }),
+        ...allAttIdsToRemove.map(attId =>
+          SupabaseService.recordDeleteTombstone('vehicle_attachment', attId, { vehicleId, docType })
+        ),
       ]);
 
-      if (vehResult.data) {
-        const existingDocs = { ...(vehResult.data.documents || {}) };
+      if (docDelRes.error && docDelRes.error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(docDelRes.error)) setProjectRestricted(docDelRes.error.message);
+        return false;
+      }
+      if (attDelRes.error && attDelRes.error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(attDelRes.error)) setProjectRestricted(attDelRes.error.message);
+        return false;
+      }
+
+      if (vehicleSnapshot) {
+        return await SupabaseService.syncParentVehicleRow(client, vehicleSnapshot);
+      }
+
+      const { data } = await client.from('vehicles').select('documents, attachments').eq('id', vehicleId).maybeSingle();
+      if (data) {
+        const existingDocs = { ...(data.documents || {}) };
         delete existingDocs[docType];
         const prevExcluded = Array.isArray(existingDocs._excludedDocuments) ? existingDocs._excludedDocuments : [];
         existingDocs._excludedDocuments = Array.from(new Set([...prevExcluded, docType]));
-        const updatedAtts = Array.isArray(vehResult.data.attachments)
-          ? vehResult.data.attachments.filter((a: any) => a.category !== docType)
+        const updatedAtts = Array.isArray(data.attachments)
+          ? data.attachments.filter((a: any) => a.category !== docType && !allAttIdsToRemove.includes(a.id))
           : [];
-        await client.from('vehicles').update({
-          documents: existingDocs,
-          attachments: updatedAtts,
-          updated_at: new Date().toISOString(),
-        }).eq('id', vehicleId);
+        const { error: updErr } = await client
+          .from('vehicles')
+          .update({
+            documents: existingDocs,
+            attachments: updatedAtts,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', vehicleId);
+        if (updErr) {
+          if (isQuotaOrRestrictionError(updErr)) setProjectRestricted(updErr.message);
+          return false;
+        }
       }
       return true;
     } catch (err: any) {
@@ -1979,18 +2172,22 @@ export class SupabaseService {
       const row = toDatabaseServiceOrder(so);
       const hasAtts = Array.isArray(so.attachments) && so.attachments.length > 0;
 
-      const [soResult] = await Promise.all([
+      const [soResult, attResult] = await Promise.all([
         client.from('service_orders').upsert(row, { onConflict: 'id' }),
         hasAtts
           ? client.from('service_order_attachments').upsert(
               so.attachments!.map(att => toDatabaseServiceOrderAttachment(so.id, att)),
               { onConflict: 'id' }
             )
-          : Promise.resolve(null),
+          : Promise.resolve({ error: null }),
       ]);
 
       if (soResult.error) {
         if (isQuotaOrRestrictionError(soResult.error)) setProjectRestricted(soResult.error.message);
+        return false;
+      }
+      if (attResult?.error && attResult.error.code !== 'PGRST205') {
+        if (isQuotaOrRestrictionError(attResult.error)) setProjectRestricted(attResult.error.message);
         return false;
       }
 
@@ -2142,6 +2339,7 @@ export class SupabaseService {
     onVehicleDocumentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
     onVehicleAttachmentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
     onVehicleEquipmentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
+    onServiceOrderAttachmentChange?: (event: 'INSERT' | 'UPDATE' | 'DELETE', payload: any) => void;
     onAuditDelete?: (tombstone: DeleteTombstone) => void;
   }): () => void {
     if (isProjectRestricted()) return () => {};
@@ -2160,6 +2358,11 @@ export class SupabaseService {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'service_orders' },
           payload => callbacks.onServiceOrderChange?.(payload.eventType as any, payload)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'service_order_attachments' },
+          payload => callbacks.onServiceOrderAttachmentChange?.(payload.eventType as any, payload)
         )
         .on(
           'postgres_changes',

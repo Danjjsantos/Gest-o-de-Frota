@@ -57,11 +57,16 @@ export const LoginScreen: React.FC = () => {
 
     setLoading(true);
     try {
-      // If local users haven't loaded yet, try syncing from Supabase before failing
-      if (users.length === 0) {
+      // Se ainda não há usuários locais ou o sincronismo inicial estiver em andamento, sincroniza antes de validar
+      if (users.length === 0 || isInitialCloudSyncing) {
         await syncSupabaseNow();
       }
-      const result = login(cleanEmail, cleanPass);
+      let result = login(cleanEmail, cleanPass);
+      // Caso o cache local estivesse desatualizado (ex.: novo usuário ou senha alterada em outro navegador), sincroniza e tenta novamente
+      if (!result.success) {
+        await syncSupabaseNow();
+        result = login(cleanEmail, cleanPass);
+      }
       if (!result.success) {
         setError(result.error || 'Credenciais inválidas. Verifique os dados e tente novamente.');
       } else {
