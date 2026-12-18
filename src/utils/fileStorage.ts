@@ -16,28 +16,64 @@ function openDB(): Promise<IDBDatabase> {
   if (cachedDbPromise) return cachedDbPromise;
 
   cachedDbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME);
+    let settled = false;
+    const timeoutId = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cachedDbPromise = null;
+        reject(new Error('IndexedDB open timeout'));
       }
-    };
-    request.onsuccess = () => {
-      const db = request.result;
-      db.onversionchange = () => {
-        db.close();
-        cachedDbPromise = null;
+    }, 2000);
+
+    try {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME);
+        }
       };
-      db.onclose = () => {
-        cachedDbPromise = null;
+      request.onsuccess = () => {
+        clearTimeout(timeoutId);
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          cachedDbPromise = null;
+        };
+        db.onclose = () => {
+          cachedDbPromise = null;
+        };
+        if (!settled) {
+          settled = true;
+          resolve(db);
+        } else {
+          db.close();
+        }
       };
-      resolve(db);
-    };
-    request.onerror = () => {
-      cachedDbPromise = null;
-      reject(request.error);
-    };
+      request.onerror = () => {
+        clearTimeout(timeoutId);
+        if (!settled) {
+          settled = true;
+          cachedDbPromise = null;
+          reject(request.error || new Error('IndexedDB open error'));
+        }
+      };
+      request.onblocked = () => {
+        clearTimeout(timeoutId);
+        if (!settled) {
+          settled = true;
+          cachedDbPromise = null;
+          reject(new Error('IndexedDB open blocked'));
+        }
+      };
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (!settled) {
+        settled = true;
+        cachedDbPromise = null;
+        reject(err);
+      }
+    }
   });
 
   return cachedDbPromise;

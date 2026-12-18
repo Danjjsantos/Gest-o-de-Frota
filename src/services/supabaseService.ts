@@ -58,6 +58,17 @@ export interface SelectiveFetchOptions {
   fetchTombstones?: boolean;
 }
 
+export interface FetchAllResult {
+  vehicles: Vehicle[];
+  serviceOrders: ServiceOrder[];
+  users: User[];
+  notifications: SystemNotification[];
+  settings: NotificationSettings | null;
+  tombstones: DeleteTombstone[];
+  partialBlobs?: boolean;
+  hydratedBlobCount?: number;
+}
+
 export const REQUIRED_TABLES: Array<{ name: string; label: string; description: string }> = [
   { name: 'vehicles', label: 'Veículos da Frota', description: 'Armazena caminhões, carretas, vácuo e dados principais' },
   { name: 'service_orders', label: 'Ordens de Serviço (OS)', description: 'Ordens abertas, em andamento, atribuídas e finalizadas' },
@@ -831,9 +842,15 @@ export class SupabaseService {
       ]);
 
       for (const r of [vehRes, soRes, userRes, notifRes, setRes, tombRes]) {
-        if (r.error && isQuotaOrRestrictionError(r.error)) {
-          setProjectRestricted(r.error.message);
-          return null;
+        if (r.error) {
+          if (isQuotaOrRestrictionError(r.error)) {
+            setProjectRestricted(r.error.message);
+            return null;
+          }
+          // Nunca retornar listas vazias em falhas transitórias de rede/timeout, senão o cliente interpreta como exclusão remota
+          if (r.error.code !== 'PGRST205') {
+            return null;
+          }
         }
       }
 
@@ -1214,7 +1231,131 @@ export class SupabaseService {
   }
 
   /**
-   * Hidrata metadados de subtabelas buscando binários (base64) em paralelo apenas para IDs ausentes no cache local
+   * Busca colunas binárias em pequenos lotes com concorrência limitada e fallback unitário para evitar statement timeout do Postgres
+   */
+  private static async fetchBlobsInChunks(
+    client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    table: string,
+    selectCols: string,
+    ids: string[],
+    chunkSize: number,
+    concurrency = 3
+  ): Promise<{ rows: any[]; hadErrors: boolean }> {
+    if (ids.length === 0 || isProjectRestricted()) {
+      return { rows: [], hadErrors: false };
+    }
+
+    const chunks: string[][] = [];
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      chunks.push(ids.slice(i, i + chunkSize));
+    }
+
+    const rows: any[] = [];
+    let hadErrors = false;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < chunks.length && !isProjectRestricted()) {
+        const myIndex = cursor++;
+        const chunk = chunks[myIndex];
+        try {
+          const { data, error } = await client.from(table).select(selectCols).in('id', chunk);
+          if (!error) {
+            if (Array.isArray(data)) rows.push(...data);
+            continue;
+          }
+          if (error.code === 'PGRST205') continue;
+          if (isQuotaOrRestrictionError(error)) {
+            setProjectRestricted(error.message);
+            hadErrors = true;
+            return;
+          }
+          // Falha em lote (ex: 57014 statement timeout): tentar cada ID individualmente
+          if (chunk.length > 1) {
+            for (const singleId of chunk) {
+              if (isProjectRestricted()) break;
+              try {
+                const singleRes = await client.from(table).select(selectCols).eq('id', singleId).maybeSingle();
+                if (!singleRes.error) {
+                  if (singleRes.data) rows.push(singleRes.data);
+                } else if (isQuotaOrRestrictionError(singleRes.error)) {
+                  setProjectRestricted(singleRes.error.message);
+                  hadErrors = true;
+                  return;
+                } else {
+                  hadErrors = true;
+                }
+              } catch {
+                hadErrors = true;
+              }
+            }
+          } else {
+            hadErrors = true;
+          }
+        } catch (err: any) {
+          if (isQuotaOrRestrictionError(err)) {
+            setProjectRestricted(err.message);
+            hadErrors = true;
+            return;
+          }
+          hadErrors = true;
+        }
+      }
+    };
+
+    const workersCount = Math.min(concurrency, chunks.length);
+    await Promise.all(Array.from({ length: workersCount }, () => worker()));
+    return { rows, hadErrors };
+  }
+
+  /**
+   * Executa upserts em lotes menores para evitar timeout/HTTP 413 com payloads base64 grandes
+   */
+  private static async upsertInChunks(
+    client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    table: string,
+    rows: any[],
+    chunkSize: number,
+    onConflict = 'id'
+  ): Promise<{ count: number; error: any | null }> {
+    if (rows.length === 0) return { count: 0, error: null };
+    let count = 0;
+
+    for (let i = 0; i < rows.length; i += chunkSize) {
+      if (isProjectRestricted()) {
+        return { count, error: { message: 'Supabase restrito' } };
+      }
+      const chunk = rows.slice(i, i + chunkSize);
+      const { error } = await client.from(table).upsert(chunk, { onConflict });
+      if (error) {
+        if (error.code === 'PGRST205') return { count: 0, error };
+        if (isQuotaOrRestrictionError(error)) {
+          setProjectRestricted(error.message);
+          return { count, error };
+        }
+        // Fallback unitário se o lote falhar por tamanho/timeout
+        if (chunk.length > 1) {
+          for (const item of chunk) {
+            const single = await client.from(table).upsert(item, { onConflict });
+            if (single.error) {
+              if (isQuotaOrRestrictionError(single.error)) setProjectRestricted(single.error.message);
+              return { count, error: single.error };
+            }
+            count += 1;
+          }
+        } else {
+          return { count, error };
+        }
+      } else {
+        count += chunk.length;
+      }
+    }
+
+    return { count, error: null };
+  }
+
+  /**
+   * Hidrata metadados de subtabelas buscando binários (base64) em lotes paralelos apenas para IDs ausentes no cache local
    */
   private static async hydrateSubtableBlobs(
     client: NonNullable<ReturnType<typeof getSupabaseClient>>,
@@ -1228,6 +1369,8 @@ export class SupabaseService {
     allVehAtts: any[];
     allEqs: any[];
     allSoAtts: any[];
+    hadBlobErrors: boolean;
+    hydratedBlobCount: number;
   }> {
     const missingDocBlobIds = rawDocs
       .filter((d: any) => {
@@ -1253,53 +1396,52 @@ export class SupabaseService {
       .map((a: any) => a.id);
 
     const [docBlobsRes, attBlobsRes, eqBlobsRes, soAttBlobsRes] = await Promise.all([
-      missingDocBlobIds.length > 0
-        ? client.from('vehicle_documents').select('id, file_url').in('id', missingDocBlobIds)
-        : (!localCache && rawDocs.length > 0
-            ? client.from('vehicle_documents').select('id, file_url')
-            : Promise.resolve({ data: [] as any[] })),
-      missingAttIds.length > 0
-        ? client.from('vehicle_attachments').select('id, data_url').in('id', missingAttIds)
-        : Promise.resolve({ data: [] as any[] }),
-      missingEqIds.length > 0
-        ? client.from('vehicle_equipments').select('id, file_url').in('id', missingEqIds)
-        : Promise.resolve({ data: [] as any[] }),
-      missingSoAttIds.length > 0
-        ? client.from('service_order_attachments').select('id, data_url').in('id', missingSoAttIds)
-        : Promise.resolve({ data: [] as any[] }),
+      SupabaseService.fetchBlobsInChunks(client, 'vehicle_documents', 'id, file_url', missingDocBlobIds, 10, 3),
+      SupabaseService.fetchBlobsInChunks(client, 'vehicle_attachments', 'id, data_url', missingAttIds, 4, 3),
+      SupabaseService.fetchBlobsInChunks(client, 'vehicle_equipments', 'id, file_url', missingEqIds, 10, 3),
+      SupabaseService.fetchBlobsInChunks(client, 'service_order_attachments', 'id, data_url', missingSoAttIds, 4, 3),
     ]);
 
     const docBlobMap = new Map<string, string>();
-    (docBlobsRes.data || []).forEach((b: any) => { if (b.file_url) docBlobMap.set(b.id, b.file_url); });
+    docBlobsRes.rows.forEach((b: any) => { if (b.file_url) docBlobMap.set(b.id, b.file_url); });
 
     const attBlobMap = new Map<string, string>();
-    (attBlobsRes.data || []).forEach((b: any) => { if (b.data_url) attBlobMap.set(b.id, b.data_url); });
+    attBlobsRes.rows.forEach((b: any) => { if (b.data_url) attBlobMap.set(b.id, b.data_url); });
 
     const eqBlobMap = new Map<string, string>();
-    (eqBlobsRes.data || []).forEach((b: any) => { if (b.file_url) eqBlobMap.set(b.id, b.file_url); });
+    eqBlobsRes.rows.forEach((b: any) => { if (b.file_url) eqBlobMap.set(b.id, b.file_url); });
 
     const soAttBlobMap = new Map<string, string>();
-    (soAttBlobsRes.data || []).forEach((b: any) => { if (b.data_url) soAttBlobMap.set(b.id, b.data_url); });
+    soAttBlobsRes.rows.forEach((b: any) => { if (b.data_url) soAttBlobMap.set(b.id, b.data_url); });
+
+    const hydratedBlobCount =
+      docBlobMap.size + attBlobMap.size + eqBlobMap.size + soAttBlobMap.size;
+
+    const hadBlobErrors =
+      docBlobsRes.hadErrors ||
+      attBlobsRes.hadErrors ||
+      eqBlobsRes.hadErrors ||
+      soAttBlobsRes.hadErrors;
 
     return {
       allDocs: rawDocs.map((d: any) => ({ ...d, file_url: docBlobMap.get(d.id) || null })),
       allVehAtts: rawAtts.map((a: any) => ({ ...a, data_url: attBlobMap.get(a.id) || '' })),
       allEqs: rawEqs.map((e: any) => ({ ...e, file_url: eqBlobMap.get(e.id) || null })),
       allSoAtts: rawSoAtts.map((a: any) => ({ ...a, data_url: soAttBlobMap.get(a.id) || '' })),
+      hadBlobErrors,
+      hydratedBlobCount,
     };
   }
 
   /**
-   * Carrega todos os dados do Supabase em apenas 2 round-trips paralelos (Metadados -> Binários faltantes)
+   * Carrega todos os dados em 2 fases rápidas:
+   * 1) Metadados completos (~170KB) entregues imediatamente via onMetadataReady
+   * 2) Hidratação chunked apenas dos arquivos binários (base64) ausentes no cache local
    */
-  static async fetchAll(localCache?: LocalBinaryCacheHint): Promise<{
-    vehicles: Vehicle[];
-    serviceOrders: ServiceOrder[];
-    users: User[];
-    notifications: SystemNotification[];
-    settings: NotificationSettings | null;
-    tombstones: DeleteTombstone[];
-  }> {
+  static async fetchAll(
+    localCache?: LocalBinaryCacheHint,
+    onMetadataReady?: (metaResult: FetchAllResult) => void
+  ): Promise<FetchAllResult> {
     const client = getSupabaseClient();
     if (!client) throw new Error('Cliente Supabase não configurado');
 
@@ -1307,7 +1449,7 @@ export class SupabaseService {
       throw new Error('Supabase temporariamente restrito (cota mensal excedida). Operando em modo local.');
     }
 
-    // Fase 1: Todas as 10 consultas em paralelo (1 único round-trip de rede!)
+    // Fase 1: Todas as 10 consultas de metadados em paralelo (1 único round-trip ultraleve)
     const [
       usersRes,
       vehRes,
@@ -1332,12 +1474,21 @@ export class SupabaseService {
       client.from('service_order_attachments').select('id, service_order_id, name, size, type, uploaded_at'),
     ]);
 
-    for (const r of [usersRes, vehRes, soRes, notifRes]) {
-      if (r.error) {
-        if (isQuotaOrRestrictionError(r.error)) {
-          setProjectRestricted(r.error.message);
-          throw new Error(`Cota do Supabase excedida: ${r.error.message}`);
-        }
+    for (const r of [
+      usersRes,
+      vehRes,
+      soRes,
+      notifRes,
+      settingsRes,
+      tombRes,
+      docsMetaRes,
+      attsMetaRes,
+      eqsMetaRes,
+      soAttsMetaRes,
+    ]) {
+      if (r.error && isQuotaOrRestrictionError(r.error)) {
+        setProjectRestricted(r.error.message);
+        throw new Error(`Cota do Supabase excedida: ${r.error.message}`);
       }
     }
     if (usersRes.error && usersRes.error.code !== 'PGRST205') {
@@ -1350,36 +1501,14 @@ export class SupabaseService {
       throw new Error(`Erro ao buscar ordens de serviço: ${soRes.error.message}`);
     }
 
-    // Fase 2: Baixar em paralelo APENAS binários base64 ausentes no cache local
-    const { allDocs, allVehAtts, allEqs, allSoAtts } = await SupabaseService.hydrateSubtableBlobs(
-      client,
-      Array.isArray(docsMetaRes.data) ? docsMetaRes.data : [],
-      Array.isArray(attsMetaRes.data) ? attsMetaRes.data : [],
-      Array.isArray(eqsMetaRes.data) ? eqsMetaRes.data : [],
-      Array.isArray(soAttsMetaRes.data) ? soAttsMetaRes.data : [],
-      localCache
-    );
-
-    const docsByVehicle = SupabaseService.groupByKey(allDocs, 'vehicle_id');
-    const attsByVehicle = SupabaseService.groupByKey(allVehAtts, 'vehicle_id');
-    const eqsByVehicle = SupabaseService.groupByKey(allEqs, 'vehicle_id');
-    const attsBySo = SupabaseService.groupByKey(allSoAtts, 'service_order_id');
+    const rawVehRows = vehRes.data || [];
+    const rawSoRows = soRes.data || [];
+    const rawDocsMeta = Array.isArray(docsMetaRes.data) ? docsMetaRes.data : [];
+    const rawAttsMeta = Array.isArray(attsMetaRes.data) ? attsMetaRes.data : [];
+    const rawEqsMeta = Array.isArray(eqsMetaRes.data) ? eqsMetaRes.data : [];
+    const rawSoAttsMeta = Array.isArray(soAttsMetaRes.data) ? soAttsMetaRes.data : [];
 
     const mappedUsers: User[] = (usersRes.data || []).map(toFrontendUser);
-
-    const mappedVehicles: Vehicle[] = (vehRes.data || []).map(row =>
-      SupabaseService.assembleVehicle(
-        row,
-        docsByVehicle.get(row.id) || [],
-        attsByVehicle.get(row.id) || [],
-        eqsByVehicle.get(row.id) || []
-      )
-    );
-
-    const mappedServiceOrders: ServiceOrder[] = (soRes.data || []).map(row =>
-      SupabaseService.assembleServiceOrder(row, attsBySo.get(row.id) || [])
-    );
-
     const mappedNotifications: SystemNotification[] = (notifRes.data || []).map(toFrontendNotification);
     const mappedSettings = settingsRes.data ? toFrontendSettings(settingsRes.data) : null;
     const mappedTombstones: DeleteTombstone[] = (tombRes.data || [])
@@ -1391,6 +1520,73 @@ export class SupabaseService {
         details: row.details || {},
       }));
 
+    // Entregar metadados imediatamente para desbloquear login e UI em <1s
+    if (onMetadataReady) {
+      const metaDocsByVeh = SupabaseService.groupByKey(rawDocsMeta, 'vehicle_id');
+      const metaAttsByVeh = SupabaseService.groupByKey(rawAttsMeta, 'vehicle_id');
+      const metaEqsByVeh = SupabaseService.groupByKey(rawEqsMeta, 'vehicle_id');
+      const metaAttsBySo = SupabaseService.groupByKey(rawSoAttsMeta, 'service_order_id');
+
+      const metaVehicles: Vehicle[] = rawVehRows.map(row =>
+        SupabaseService.assembleVehicle(
+          row,
+          metaDocsByVeh.get(row.id) || [],
+          metaAttsByVeh.get(row.id) || [],
+          metaEqsByVeh.get(row.id) || []
+        )
+      );
+
+      const metaOrders: ServiceOrder[] = rawSoRows.map(row =>
+        SupabaseService.assembleServiceOrder(row, metaAttsBySo.get(row.id) || [])
+      );
+
+      try {
+        onMetadataReady({
+          vehicles: metaVehicles,
+          serviceOrders: metaOrders,
+          users: mappedUsers,
+          notifications: mappedNotifications,
+          settings: mappedSettings,
+          tombstones: mappedTombstones,
+        });
+      } catch {}
+    }
+
+    // Fase 2: Baixar em lotes pequenos APENAS binários base64 ausentes no cache local
+    const {
+      allDocs,
+      allVehAtts,
+      allEqs,
+      allSoAtts,
+      hadBlobErrors,
+      hydratedBlobCount,
+    } = await SupabaseService.hydrateSubtableBlobs(
+      client,
+      rawDocsMeta,
+      rawAttsMeta,
+      rawEqsMeta,
+      rawSoAttsMeta,
+      localCache
+    );
+
+    const docsByVehicle = SupabaseService.groupByKey(allDocs, 'vehicle_id');
+    const attsByVehicle = SupabaseService.groupByKey(allVehAtts, 'vehicle_id');
+    const eqsByVehicle = SupabaseService.groupByKey(allEqs, 'vehicle_id');
+    const attsBySo = SupabaseService.groupByKey(allSoAtts, 'service_order_id');
+
+    const mappedVehicles: Vehicle[] = rawVehRows.map(row =>
+      SupabaseService.assembleVehicle(
+        row,
+        docsByVehicle.get(row.id) || [],
+        attsByVehicle.get(row.id) || [],
+        eqsByVehicle.get(row.id) || []
+      )
+    );
+
+    const mappedServiceOrders: ServiceOrder[] = rawSoRows.map(row =>
+      SupabaseService.assembleServiceOrder(row, attsBySo.get(row.id) || [])
+    );
+
     return {
       vehicles: mappedVehicles,
       serviceOrders: mappedServiceOrders,
@@ -1398,6 +1594,8 @@ export class SupabaseService {
       notifications: mappedNotifications,
       settings: mappedSettings,
       tombstones: mappedTombstones,
+      partialBlobs: hadBlobErrors,
+      hydratedBlobCount,
     };
   }
 
@@ -1459,10 +1657,27 @@ export class SupabaseService {
         : Promise.resolve({ data: null }),
     ]);
 
-    for (const r of [usersRes, vehRes, soRes]) {
-      if (r.error && isQuotaOrRestrictionError(r.error)) {
-        setProjectRestricted(r.error.message);
-        throw new Error(`Cota do Supabase excedida: ${r.error.message}`);
+    for (const r of [
+      usersRes,
+      vehRes,
+      soRes,
+      notifRes,
+      settingsRes,
+      tombRes,
+      docsMetaRes,
+      attsMetaRes,
+      eqsMetaRes,
+      soAttsMetaRes,
+    ]) {
+      const err = (r as any)?.error;
+      if (err) {
+        if (isQuotaOrRestrictionError(err)) {
+          setProjectRestricted(err.message);
+          throw new Error(`Cota do Supabase excedida: ${err.message}`);
+        }
+        if (err.code !== 'PGRST205') {
+          throw new Error(`Erro na sincronização incremental: ${err.message}`);
+        }
       }
     }
 
@@ -1509,7 +1724,7 @@ export class SupabaseService {
   }
 
   /**
-   * Envia todos os dados locais para o Supabase em lotes paralelos
+   * Envia todos os dados locais para o Supabase em lotes paralelos e chunked
    */
   static async pushAll(
     vehicles: Vehicle[],
@@ -1562,12 +1777,11 @@ export class SupabaseService {
       (async () => {
         if (usersRows.length === 0) return;
         try {
-          const { error } = await client.from('users').upsert(usersRows, { onConflict: 'id' });
-          if (error) {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Usuários: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'users', usersRows, 25);
+          if (res.error) {
+            errors.push(`Usuários: ${res.error.message}`);
           } else {
-            usersCount = usersRows.length;
+            usersCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1577,12 +1791,11 @@ export class SupabaseService {
       (async () => {
         if (vehicleRows.length === 0) return;
         try {
-          const { error } = await client.from('vehicles').upsert(vehicleRows, { onConflict: 'id' });
-          if (error) {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Veículos: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'vehicles', vehicleRows, 20);
+          if (res.error) {
+            errors.push(`Veículos: ${res.error.message}`);
           } else {
-            vehiclesCount = vehicleRows.length;
+            vehiclesCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1592,12 +1805,11 @@ export class SupabaseService {
       (async () => {
         if (orderRows.length === 0) return;
         try {
-          const { error } = await client.from('service_orders').upsert(orderRows, { onConflict: 'id' });
-          if (error) {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Ordens de Serviço: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'service_orders', orderRows, 20);
+          if (res.error) {
+            errors.push(`Ordens de Serviço: ${res.error.message}`);
           } else {
-            ordersCount = orderRows.length;
+            ordersCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1607,12 +1819,11 @@ export class SupabaseService {
       (async () => {
         if (notifRows.length === 0) return;
         try {
-          const { error } = await client.from('notifications').upsert(notifRows, { onConflict: 'id' });
-          if (error) {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Notificações: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'notifications', notifRows, 25);
+          if (res.error) {
+            errors.push(`Notificações: ${res.error.message}`);
           } else {
-            notifsCount = notifRows.length;
+            notifsCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1626,7 +1837,7 @@ export class SupabaseService {
       return { usersCount, vehiclesCount, ordersCount, notifsCount, documentsCount, attachmentsCount, equipmentsCount, errors };
     }
 
-    // Lote 2: Subtabelas (documentos, anexos, equipamentos, anexos OS) em paralelo
+    // Lote 2: Subtabelas em lotes pequenos para evitar payload excessivo/timeout
     const docRows: any[] = [];
     const attRows: any[] = [];
     const eqRows: any[] = [];
@@ -1659,12 +1870,11 @@ export class SupabaseService {
       (async () => {
         if (docRows.length === 0) return;
         try {
-          const { error } = await client.from('vehicle_documents').upsert(docRows, { onConflict: 'id' });
-          if (error && error.code !== 'PGRST205') {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Documentos: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'vehicle_documents', docRows, 10);
+          if (res.error && res.error.code !== 'PGRST205') {
+            errors.push(`Documentos: ${res.error.message}`);
           } else {
-            documentsCount = docRows.length;
+            documentsCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1674,12 +1884,11 @@ export class SupabaseService {
       (async () => {
         if (attRows.length === 0) return;
         try {
-          const { error } = await client.from('vehicle_attachments').upsert(attRows, { onConflict: 'id' });
-          if (error && error.code !== 'PGRST205') {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Anexos de veículos: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'vehicle_attachments', attRows, 4);
+          if (res.error && res.error.code !== 'PGRST205') {
+            errors.push(`Anexos de veículos: ${res.error.message}`);
           } else {
-            attachmentsCount = attRows.length;
+            attachmentsCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1689,12 +1898,11 @@ export class SupabaseService {
       (async () => {
         if (eqRows.length === 0) return;
         try {
-          const { error } = await client.from('vehicle_equipments').upsert(eqRows, { onConflict: 'id' });
-          if (error && error.code !== 'PGRST205') {
-            if (isQuotaOrRestrictionError(error)) setProjectRestricted(error.message);
-            errors.push(`Equipamentos: ${error.message}`);
+          const res = await SupabaseService.upsertInChunks(client, 'vehicle_equipments', eqRows, 10);
+          if (res.error && res.error.code !== 'PGRST205') {
+            errors.push(`Equipamentos: ${res.error.message}`);
           } else {
-            equipmentsCount = eqRows.length;
+            equipmentsCount = res.count;
           }
         } catch (err: any) {
           if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
@@ -1704,7 +1912,7 @@ export class SupabaseService {
       (async () => {
         if (soAttRows.length === 0) return;
         try {
-          await client.from('service_order_attachments').upsert(soAttRows, { onConflict: 'id' });
+          await SupabaseService.upsertInChunks(client, 'service_order_attachments', soAttRows, 4);
         } catch {}
       })(),
     ]);
@@ -1744,7 +1952,7 @@ export class SupabaseService {
       }
 
       if (shouldSyncSubtables && !isProjectRestricted()) {
-        const subTasks: Promise<any>[] = [];
+        const subTasks: Promise<{ error: any | null }>[] = [];
 
         if (v.documents) {
           const docRows: any[] = [];
@@ -1755,18 +1963,18 @@ export class SupabaseService {
             }
           });
           if (docRows.length > 0) {
-            subTasks.push(Promise.resolve(client.from('vehicle_documents').upsert(docRows, { onConflict: 'id' })));
+            subTasks.push(SupabaseService.upsertInChunks(client, 'vehicle_documents', docRows, 10));
           }
         }
 
         if (Array.isArray(v.attachments) && v.attachments.length > 0) {
           const attRows = v.attachments.map(att => toDatabaseVehicleAttachment(v.id, att));
-          subTasks.push(Promise.resolve(client.from('vehicle_attachments').upsert(attRows, { onConflict: 'id' })));
+          subTasks.push(SupabaseService.upsertInChunks(client, 'vehicle_attachments', attRows, 4));
         }
 
         if (Array.isArray(v.equipments) && v.equipments.length > 0) {
           const eqRows = v.equipments.map(eq => toDatabaseVehicleEquipment(v.id, eq));
-          subTasks.push(Promise.resolve(client.from('vehicle_equipments').upsert(eqRows, { onConflict: 'id' })));
+          subTasks.push(SupabaseService.upsertInChunks(client, 'vehicle_equipments', eqRows, 10));
         }
 
         if (subTasks.length > 0) {
@@ -1775,7 +1983,6 @@ export class SupabaseService {
             if (res.status === 'rejected') return false;
             const err = res.value?.error;
             if (err && err.code !== 'PGRST205') {
-              if (isQuotaOrRestrictionError(err)) setProjectRestricted(err.message);
               return false;
             }
           }
@@ -2175,9 +2382,11 @@ export class SupabaseService {
       const [soResult, attResult] = await Promise.all([
         client.from('service_orders').upsert(row, { onConflict: 'id' }),
         hasAtts
-          ? client.from('service_order_attachments').upsert(
+          ? SupabaseService.upsertInChunks(
+              client,
+              'service_order_attachments',
               so.attachments!.map(att => toDatabaseServiceOrderAttachment(so.id, att)),
-              { onConflict: 'id' }
+              4
             )
           : Promise.resolve({ error: null }),
       ]);
