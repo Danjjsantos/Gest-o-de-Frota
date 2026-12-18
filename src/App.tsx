@@ -78,18 +78,8 @@ function MainApp() {
   return (
     <div className="flex flex-col h-screen bg-[#f8fafc] text-slate-800 antialiased overflow-hidden font-sans print:h-auto print:min-h-0 print:overflow-visible print:bg-white print:block">
       {/* Cabeçalho Superior */}
-      <header className="h-16 bg-[#0f172a] border-b border-slate-800/90 px-4 sm:px-6 flex items-center justify-between z-30 shrink-0 select-none shadow-md print:hidden">
-        {/* Esquerda: Ícone Laranja com Caminhão + GESTÃO FROTAS */}
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#ea580c] to-[#ff5500] flex items-center justify-center text-white shadow-md shadow-orange-950/40 shrink-0">
-            <Truck className="w-5 h-5 stroke-[2.2]" />
-          </div>
-          <h1 className="text-white font-black text-lg sm:text-xl tracking-wider uppercase font-sans">
-            GESTÃO FROTAS
-          </h1>
-        </div>
-
-        {/* Direita: Menu Hamburger */}
+      <header className="h-16 bg-[#0f172a] border-b border-slate-800/90 px-4 sm:px-6 flex items-center justify-start gap-3 z-30 shrink-0 select-none shadow-md print:hidden">
+        {/* Esquerda: Menu Hamburger + Ícone Laranja com Caminhão + GESTÃO FROTAS */}
         <div className="flex items-center gap-2 sm:gap-3">
           <button
             onClick={() => setIsMenuOpen(true)}
@@ -99,6 +89,15 @@ function MainApp() {
           >
             <Menu className="w-6 h-6 stroke-[2.5]" />
           </button>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[#ea580c] to-[#ff5500] flex items-center justify-center text-white shadow-md shadow-orange-950/40 shrink-0">
+            <Truck className="w-5 h-5 stroke-[2.2]" />
+          </div>
+          <h1 className="text-white font-black text-lg sm:text-xl tracking-wider uppercase font-sans">
+            GESTÃO FROTAS
+          </h1>
         </div>
       </header>
 

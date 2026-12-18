@@ -515,7 +515,6 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return false;
     }
   });
-  const hasTriggeredAlertForSessionRef = useRef<string | null>(null);
   const isIdbLoadedRef = useRef<boolean>(false);
   const idbReadyResolveRef = useRef<(() => void) | null>(null);
   const idbReadyPromiseRef = useRef<Promise<void>>(
@@ -2836,7 +2835,6 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     sessionStorage.removeItem('gestao_frotas_current_user_id');
     localStorage.removeItem('gestao_frotas_auth');
     localStorage.removeItem('gestao_frotas_current_user_id');
-    hasTriggeredAlertForSessionRef.current = null;
     setIsCriticalPopupOpen(false);
   };
 
@@ -4228,45 +4226,6 @@ export const FleetProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     return list;
   }, [expiredDocumentsList, expiringDocumentsList, criticalThreshold]);
-
-  // When manager/user is logged in, trigger audible alert and popup if critical items exist
-  useEffect(() => {
-    if (!isAuthenticated || !currentUser) return;
-    if (criticalExpiringList.length === 0) return;
-
-    const sessionKey = `${currentUser.id}-${criticalExpiringList.length}-${criticalThreshold}`;
-    if (hasTriggeredAlertForSessionRef.current === sessionKey) return;
-    hasTriggeredAlertForSessionRef.current = sessionKey;
-
-    // 1. Play audio chime if enabled
-    let audioTimeout: ReturnType<typeof setTimeout> | undefined;
-    if (settings.soundAlertEnabled) {
-      audioTimeout = setTimeout(() => {
-        playCriticalAlertSound();
-      }, 1000);
-    }
-
-    // 2. Open popup if enabled
-    let popupTimeout: ReturnType<typeof setTimeout> | undefined;
-    if (settings.popupAlertEnabled) {
-      popupTimeout = setTimeout(() => {
-        setIsCriticalPopupOpen(true);
-      }, 800);
-    }
-
-    // 3. Browser Push Notification
-    if (settings.browserPushEnabled) {
-      sendBrowserPushNotification(
-        `🚨 Alerta Crítico: Validades a menos de ${criticalThreshold}d`,
-        `Atenção ${currentUser.name}: ${criticalExpiringList.length} item(ns) estão vencidos ou vencendo nos próximos ${criticalThreshold} dias na frota.`
-      );
-    }
-
-    return () => {
-      if (audioTimeout) clearTimeout(audioTimeout);
-      if (popupTimeout) clearTimeout(popupTimeout);
-    };
-  }, [isAuthenticated, currentUser, criticalExpiringList.length, criticalThreshold, settings.soundAlertEnabled, settings.popupAlertEnabled, settings.browserPushEnabled]);
 
   const openCriticalPopup = () => setIsCriticalPopupOpen(true);
   const closeCriticalPopup = () => setIsCriticalPopupOpen(false);
